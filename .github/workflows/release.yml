@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches Cargo version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
+          assert os.environ['RELEASE_TAG'] == f'v{version}', 'Tag must match Cargo.toml version'
+          PY
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: validate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x86_64
+      - name: Build release binaries
+        run: cargo build --locked --release --bins --target x86_64-unknown-linux-gnu
+      - name: Smoke test release binaries
+        env:
+          SCRIBE_BIN_DIR: target/x86_64-unknown-linux-gnu/release
+        run: python3 scripts/smoke.py "$SCRIBE_BIN_DIR"
+      - name: Package binaries and documentation
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="scribe-rs-${RELEASE_TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/$name/bin"
+          cp target/x86_64-unknown-linux-gnu/release/scribe-rs "dist/$name/bin/"
+          cp target/x86_64-unknown-linux-gnu/release/scribe-client "dist/$name/bin/"
+          cp README.md LICENSE NOTICE "dist/$name/"
+          cp -r config proto thrift "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          sha256sum "$name.tar.gz" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist
+      - name: Verify and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          cat > /tmp/release-notes.md <<'NOTES'
+          Linux x86_64 binaries for scribe-rs and scribe-client, built with native HDFS support.
+
+          Requirements: Linux x86_64, glibc 2.35 or newer, OpenSSL 3, and system CA certificates. Kerberos deployments additionally need the system GSSAPI/Kerberos runtime and cluster credentials.
+
+          Extract the archive, then run `bin/scribe-rs --config config/scribe.yaml`. Verify the download with `sha256sum --check SHA256SUMS`.
+
+          The archive includes configuration examples, protocol definitions, README, license and notices. See the README for compatibility boundaries and delivery semantics.
+          NOTES
+          gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS --verify-tag --title "scribe-rs $RELEASE_TAG" --notes-file /tmp/release-notes.md

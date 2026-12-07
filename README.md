@@ -8,6 +8,14 @@ This is an independent project, not affiliated with or endorsed by Meta. Compati
 
 [Quick start](#build-and-run) · [Compatibility](#compatibility) · [HDFS](#hdfs) · [Delivery semantics](#delivery-semantics) · [Docker](#docker) · [Contributing](#contributing)
 
+## Downloads and releases
+
+Download packaged binaries from [GitHub Releases](https://github.com/nhuhoan/scribe-rs/releases). Automated releases currently target **Linux x86_64** with glibc 2.35+ and OpenSSL 3. Native HDFS support is included; Kerberos additionally requires the system GSSAPI runtime and deployment credentials. Other platforms can build from source.
+
+Each release contains both binaries, example configurations, protocol definitions, documentation, license notices, and `SHA256SUMS`. Download the archive and checksum file into the same directory, verify with `sha256sum --check SHA256SUMS`, then extract the archive and run `bin/scribe-rs --config config/scribe.yaml`.
+
+Maintainers publish by pushing a tag matching the Cargo package version, for example `v0.3.0`. The release workflow runs CI, builds and smoke-tests the release binaries, verifies checksums, and publishes only when all required jobs succeed. A normal push to `main` runs CI without creating a release.
+
 ## Build and run
 
 Requires Rust **1.89+**, `pkg-config` and OpenSSL development libraries (`libssl-dev` on Debian/Ubuntu). A bundled `protoc` is used unless `PROTOC` is set. Native Hadoop RPC support is enabled by default and does not require libhdfs or a JVM at runtime.

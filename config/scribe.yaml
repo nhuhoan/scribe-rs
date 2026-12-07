@@ -1,0 +1,63 @@
+# scribe-rs configuration
+# -------------------------
+
+# gRPC listen address
+listen_addr: "0.0.0.0:50051"
+
+# Apache Thrift listener (TBinaryProtocol + TFramedTransport)
+# Classic Scribe used port 1463. Leave empty / comment out to disable.
+thrift_listen_addr: "0.0.0.0:1463"
+
+# Prometheus metrics
+metrics_addr: "0.0.0.0:9090"
+
+log_level: "info"
+log_json: false
+
+# TLS for gRPC (optional)
+tls:
+  enabled: false
+  # cert_file: "./certs/cert.pem"
+  # key_file: "./certs/key.pem"
+  # client_ca_file: "./certs/ca.pem"
+  hot_reload: true
+  reload_interval_secs: 30
+
+default_store:
+  type: file
+  path: "./data/default"
+  max_file_size: 104857600
+  max_files: 10
+
+categories:
+  - name: "access"
+    store:
+      type: file
+      path: "./data/access"
+      max_file_size: 52428800
+      max_files: 20
+
+  - name: "error"
+    store:
+      type: file
+      path: "./data/error"
+      max_file_size: 52428800
+      max_files: 30
+
+  - name: "app."
+    prefix: true
+    store:
+      type: file
+      path: "./data/app"
+      max_file_size: 104857600
+      max_files: 15
+
+buffer:
+  max_memory_entries: 10000
+  max_total_entries: 100000
+  spill_dir: "./data/buffer"
+  flush_interval_secs: 5
+
+# Compatibility limits and optional retry policy
+max_msg_per_second: 0
+max_queue_bytes: 0

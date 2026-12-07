@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package scribe;
+
+// Log entry — keeps the original Scribe spirit: category + message
+message LogEntry {
+  // High-level destination / routing key (required)
+  string category = 1;
+
+  // The actual log line / payload
+  string message = 2;
+
+  // Optional key-value metadata
+  map<string, string> metadata = 3;
+
+  // Unix epoch milliseconds. 0 = server assigns current time
+  int64 timestamp_ms = 4;
+
+  // Optional binary payload; when nonempty it takes precedence over message.
+  bytes message_bytes = 5;
+}
+
+message LogRequest {
+  repeated LogEntry entries = 1;
+}
+
+message LogResponse {
+  // Length of the accepted prefix: durably journaled or written.
+  // Retry only the unaccepted suffix. Ambiguous transport failures may duplicate records.
+  uint32 accepted = 1;
+  string error = 2;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  string version = 1;
+  uint64 total_received = 2;
+  uint64 total_buffered = 3;
+  uint64 total_flushed = 4;
+  uint64 total_dropped = 5;
+  map<string, uint64> category_counts = 6;
+  string uptime = 7;
+}
+
+service Scribe {
+  // Preferred: send a batch of entries
+  rpc Log(LogRequest) returns (LogResponse);
+
+  // High-volume streaming
+  rpc LogStream(stream LogEntry) returns (LogResponse);
+
+  // Health + basic stats
+  rpc Status(StatusRequest) returns (StatusResponse);
+}

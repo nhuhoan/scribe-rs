@@ -1,0 +1,9 @@
+scribe-rs
+Copyright 2026 scribe-rs contributors
+
+This project reimplements interfaces and behaviors of Facebook Scribe.
+Original configuration fixtures under tests/fixtures/original retain their
+Facebook copyright and Apache-2.0 notices.
+
+thrift/fb303.thrift is derived from Apache Thrift's fb303 interface and
+retains its Apache Software Foundation license header.

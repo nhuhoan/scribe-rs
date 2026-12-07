@@ -1,0 +1,10 @@
+/target
+/data
+**/*.rs.bk
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+tests/hdfs-mini/target
+tests/hdfs-mini/classpath.txt

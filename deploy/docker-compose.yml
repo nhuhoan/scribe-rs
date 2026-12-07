@@ -1,0 +1,17 @@
+services:
+  scribe:
+    build: ..
+    ports:
+      - "50051:50051"
+      - "9090:9090"
+      - "1463:1463"
+    volumes:
+      - scribe-data:/data
+      - ../config/scribe.yaml:/etc/scribe/scribe.yaml:ro
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      - RUST_LOG=info
+
+volumes:
+  scribe-data:

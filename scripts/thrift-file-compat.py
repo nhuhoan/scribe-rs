@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory(prefix='scribe-cpp-') as directory:
 grpc_listen_addr=127.0.0.1:{grpc}
 metrics_addr=127.0.0.1:{metrics}
 buffer_dir={root}/journal
+ack_mode=durable
 <store>
 category=test
 type=thriftfile

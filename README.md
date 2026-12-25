@@ -12,7 +12,43 @@ This is an independent project, not affiliated with or endorsed by Meta. Compati
 
 > **Upgrading from 0.3.0:** legacy `key=value` configurations now acknowledge records from memory by default, like the original Scribe, so a crash can lose acknowledged records. Set `ack_mode=durable` to keep the 0.3.0 behavior. YAML configurations are unaffected.
 
-[Quick start](#build-and-run) · [Compatibility](#compatibility) · [HDFS](#hdfs) · [Delivery semantics](#delivery-semantics) · [Docker](#docker) · [Performance](#performance) · [Contributing](#contributing)
+[Quick start](#build-and-run) · [Comparison](#compared-with-the-original-scribe) · [Compatibility](#compatibility) · [HDFS](#hdfs) · [Delivery semantics](#delivery-semantics) · [Docker](#docker) · [Performance](#performance) · [Contributing](#contributing)
+
+## Compared with the original Scribe
+
+The original Scribe is archived and no longer maintained. scribe-rs is meant to read its configuration files, serve its clients and continue its buffer files, and adds what is missing below. "Original" is the public source at the commit named under [Compatibility](#compatibility).
+
+| Feature | Original Scribe (C++) | scribe-rs |
+| --- | :---: | :---: |
+| **Same in both** | | |
+| Thrift port for existing Scribe clients (`Log` API and fb303 management) | ✅ | ✅ |
+| `key=value` configuration files | ✅ | ✅ |
+| Category, prefix and default routing | ✅ | ✅ |
+| `file`, `thriftfile`, `multifile`, `thriftmultifile`, `network`, `buffer`, `bucket`, `multi`, `category`, `null` stores | ✅ | ✅ |
+| Disk buffering and replay when the destination is down | ✅ | ✅ |
+| Acknowledgment from memory with batched writes | ✅ | ✅ (default for `key=value` files) |
+| **Reliability** | | |
+| Acknowledgment only after data is synced to disk or accepted upstream | ❌ | ✅ `ack_mode=durable`, YAML default |
+| Queues drained on SIGTERM | ❌ (only through fb303 `shutdown`) | ✅ |
+| Reload without restart | ✅ fb303 `reinitialize` | ✅ fb303 or SIGHUP, restores the old routing on failure |
+| Unreadable buffer data after a crash | Discarded | Kept in a `.corrupt` file |
+| Limit on the number of kept log files | ❌ | ✅ `max_files` |
+| **Interfaces and security** | | |
+| gRPC API with streaming, timestamps and metadata | ❌ | ✅ |
+| TLS and mTLS | ❌ | ✅ gRPC only |
+| Remote `shutdown` and `reinitialize` blocked by default | ❌ | ✅ |
+| Checking who connects to the Thrift port (login or certificate) | ❌ | ❌ restrict by firewall, or use gRPC with mTLS |
+| **Operations** | | |
+| Prometheus metrics and Grafana dashboard | ❌ (fb303 counters) | ✅ (fb303 counters as well) |
+| HDFS | Through libhdfs, needs a JVM | Native Rust client or WebHDFS, no JVM |
+| YAML configuration with strict validation | ❌ | ✅ |
+| Prebuilt Linux binaries, Dockerfile | ❌ | ✅ |
+| **Where the original is ahead** | | |
+| Peak memory in our [benchmark](#performance) | 5 to 30 MB | 12 to 78 MB |
+| Messages lost on SIGKILL in memory mode, same benchmark | 17 to 80 | 669 to 2,190, at about 2.8 times the message rate |
+| Production history | Used at Facebook | Beta |
+
+[Explicit differences](#explicit-differences-from-the-archived-implementation) lists behavior that intentionally differs.
 
 ## Downloads and releases
 

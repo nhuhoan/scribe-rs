@@ -1,5 +1,7 @@
 /target
 /data
+/bench-results
+/load
 **/*.rs.bk
 .idea/
 .vscode/

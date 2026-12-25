@@ -16,6 +16,8 @@ pub struct NativeHdfsStore {
     serial: Mutex<()>,
     legacy: Option<crate::legacy_file::LegacyFileConfig>,
     remote: Mutex<Option<crate::hdfs_layout::RemoteFile>>,
+    /// Modern output file still below max_size: (path, size).
+    open: Mutex<Option<(String, u64)>>,
 }
 impl NativeHdfsStore {
     pub fn new(
@@ -37,6 +39,7 @@ impl NativeHdfsStore {
             serial: Mutex::new(()),
             legacy,
             remote: Mutex::new(None),
+            open: Mutex::new(None),
         })
     }
     async fn append_remote(&self, name: &str, data: Vec<u8>) -> Result<()> {
@@ -113,6 +116,18 @@ impl NativeHdfsStore {
         if let Some(cfg) = &self.legacy {
             return self.write_legacy(data, events, cfg).await;
         }
+        let size = data.len() as u64;
+        let mut open = self.open.lock().await;
+        // Taken before I/O: after an ambiguous failure or timeout the retry starts a fresh file.
+        if let Some((name, old)) = open.take() {
+            if old + size <= self.max_size {
+                let mut writer = self.client.append(&name).await?;
+                writer.write_bytes(data.into()).await?;
+                writer.close().await?;
+                *open = Some((name, old + size));
+                return Ok(());
+            }
+        }
         let name = format!(
             "{}/scribe_{}_{:020}.log",
             self.path.trim_end_matches('/'),
@@ -127,6 +142,7 @@ impl NativeHdfsStore {
         writer.write_bytes(data.into()).await?;
         writer.close().await?;
         self.client.rename(&temporary, &name, false).await?;
+        *open = Some((name, size));
         if self.max_files > 0 {
             // Retention errors after commit are warnings, not false negative ACKs.
             if let Err(e) = self.cleanup().await {

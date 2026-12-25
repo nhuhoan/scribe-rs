@@ -1,5 +1,7 @@
+mod best_effort;
 mod compat_store;
 mod config;
+mod failover;
 mod hdfs_layout;
 mod incoming;
 mod legacy_buffer;
@@ -8,6 +10,7 @@ mod legacy_file;
 #[cfg(feature = "native-hdfs")]
 mod native_hdfs;
 mod network;
+mod queue;
 mod router;
 mod service;
 mod store;
@@ -41,13 +44,27 @@ use scribe::scribe_server::ScribeServer;
     about = "Scribe log aggregation (gRPC + optional Thrift)"
 )]
 struct Args {
-    #[arg(short, long, default_value = "config/scribe.yaml")]
-    config: String,
+    #[arg(short, long)]
+    config: Option<String>,
+    /// Thrift port of a legacy configuration that does not set one
+    #[arg(short, long)]
+    port: Option<u16>,
+    /// Configuration file, as accepted by the original scribed
+    #[arg(conflicts_with = "config")]
+    file: Option<String>,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let cfg = Config::load(&args.config)?;
+    let source = args
+        .config
+        .or(args.file)
+        .unwrap_or_else(|| "config/scribe.yaml".into());
+    let mut cfg = Config::load(&source)?;
+    if let (Some(port), true) = (args.port, cfg.default_port) {
+        cfg.thrift_listen_addr = Some(format!("0.0.0.0:{port}"));
+    }
+    let cfg = cfg;
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
     let subscriber = tracing_subscriber::fmt()
@@ -62,9 +79,13 @@ async fn main() -> Result<()> {
         .with_http_listener(cfg.metrics_addr.parse::<SocketAddr>()?)
         .install()
         .context("install prometheus exporter")?;
+    raise_descriptor_limit();
+    for warning in &cfg.warnings {
+        warn!("{warning}");
+    }
     let router = Arc::new(Router::new(&cfg).await?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    router.set_control(args.config.clone(), shutdown_tx.clone());
+    router.set_control(source, shutdown_tx.clone());
     #[cfg(unix)]
     let reload_task = {
         let router = router.clone();
@@ -87,13 +108,13 @@ async fn main() -> Result<()> {
     });
     let flush_router = router.clone();
     let mut flush_shutdown = shutdown_rx.clone();
-    let flush_secs = cfg.buffer.flush_interval_secs;
     let flusher = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(flush_secs));
+        let mut wait = Duration::ZERO;
         loop {
             tokio::select! {
                 _ = stopped(&mut flush_shutdown) => break,
-                _ = tick.tick() => {
+                _ = tokio::time::sleep(wait) => {
+                    wait = flush_router.flush_interval();
                     if let Err(e) = flush_router.try_flush().await { tracing::debug!(error = %e, "retry journals later"); }
                     metrics::gauge!("scribe_buffer_entries").set(flush_router.buffered() as f64);
                 }
@@ -135,6 +156,21 @@ async fn main() -> Result<()> {
     };
     router.drain().await;
     result.and(flush_result).and(thrift_result)
+}
+
+/// Many categories and connections need descriptors; the usual soft limit is only 1024.
+fn raise_descriptor_limit() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{getrlimit, setrlimit, Resource};
+        let mut limit = getrlimit(Resource::Nofile);
+        if limit.current != limit.maximum {
+            limit.current = limit.maximum;
+            if let Err(e) = setrlimit(Resource::Nofile, limit) {
+                warn!(error = %e, "could not raise the file descriptor limit");
+            }
+        }
+    }
 }
 
 pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {

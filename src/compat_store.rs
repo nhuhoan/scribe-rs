@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-/// WebHDFS writes closed immutable batch files. A lost CREATE response is ambiguous;
+/// WebHDFS appends batches to one file until max_size. A lost response is ambiguous;
 /// the outer journal retries at least once. No fallback CREATE after failed APPEND.
 pub fn hdfs_bytes(entry: &Entry, newlines: bool, category: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -35,6 +35,8 @@ pub struct HdfsStore {
     serial: Mutex<()>,
     legacy: Option<crate::legacy_file::LegacyFileConfig>,
     remote: Mutex<Option<crate::hdfs_layout::RemoteFile>>,
+    /// Modern output file still below max_size: (name, size).
+    open: Mutex<Option<(String, u64)>>,
 }
 impl HdfsStore {
     pub fn new(
@@ -60,6 +62,7 @@ impl HdfsStore {
             serial: Mutex::new(()),
             legacy,
             remote: Mutex::new(None),
+            open: Mutex::new(None),
         })
     }
     fn url(&self, name: &str, op: &str) -> reqwest::Url {
@@ -190,48 +193,23 @@ impl HdfsStore {
         if let Some(cfg) = &self.legacy {
             return self.write_legacy(bytes, events, cfg).await;
         }
+        let size = bytes.len() as u64;
+        let mut open = self.open.lock().await;
+        // Taken before I/O: after an ambiguous failure the retry starts a fresh file.
+        if let Some((name, old)) = open.take() {
+            if old + size <= self.max_size {
+                self.append_remote(&name, bytes, true).await?;
+                *open = Some((name, old + size));
+                return Ok(());
+            }
+        }
         let name = format!(
             "scribe_{}_{:020}.log",
             chrono::Utc::now().format("%Y%m%d_%H%M%S_%9f"),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let mut url = self.url(&name, "CREATE");
-        url.query_pairs_mut().append_pair("overwrite", "false");
-        // WebHDFS CREATE is a two-step NameNode -> DataNode request.
-        let response = self
-            .client
-            .put(url.clone())
-            .send()
-            .await?
-            .error_for_status()?;
-        if response.status() != reqwest::StatusCode::TEMPORARY_REDIRECT {
-            bail!(
-                "WebHDFS CREATE must redirect to a DataNode; got {}",
-                response.status()
-            );
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .ok_or_else(|| anyhow::anyhow!("WebHDFS redirect missing Location"))?
-            .to_str()?;
-        let target = url.join(location)?;
-        if !matches!(target.scheme(), "http" | "https") {
-            bail!("invalid DataNode scheme");
-        }
-        let response = self
-            .client
-            .put(target)
-            .body(bytes)
-            .send()
-            .await?
-            .error_for_status()?;
-        if response.status() != reqwest::StatusCode::CREATED {
-            bail!(
-                "WebHDFS DataNode did not confirm CREATE: {}",
-                response.status()
-            );
-        }
+        self.append_remote(&name, bytes, false).await?;
+        *open = Some((name, size));
         if let Err(e) = self.cleanup().await {
             tracing::warn!(error = %e, "WebHDFS retention failed after successful write");
         }
@@ -311,10 +289,39 @@ impl Store for HdfsStore {
     }
 }
 
+async fn drain_children(children: Vec<Arc<dyn Store>>) -> Vec<Entry> {
+    let mut left = Vec::new();
+    for child in children {
+        left.extend(child.drain().await);
+    }
+    left
+}
 fn child_counters(children: impl IntoIterator<Item = Arc<dyn Store>>) -> HashMap<String, u64> {
     let mut result = HashMap::new();
     for child in children {
         for (key, value) in child.counters() {
+            *result.entry(key).or_default() += value;
+        }
+    }
+    result
+}
+/// Attributes the counters of a store to `category`, unless they already name one.
+pub fn labelled(
+    category: &str,
+    counters: HashMap<String, u64>,
+) -> impl Iterator<Item = (String, u64)> + '_ {
+    counters.into_iter().map(move |(key, value)| {
+        if key.contains('\0') {
+            (key, value)
+        } else {
+            (format!("{category}\0{key}"), value)
+        }
+    })
+}
+fn category_counters(children: &HashMap<String, Arc<dyn Store>>) -> HashMap<String, u64> {
+    let mut result = HashMap::new();
+    for (category, child) in children {
+        for (key, value) in labelled(category, child.counters()) {
             *result.entry(key).or_default() += value;
         }
     }
@@ -332,6 +339,32 @@ async fn maintain_children(children: Vec<Arc<dyn Store>>) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+/// Records for one child, with their positions in the batch.
+type Group = (Arc<dyn Store>, Vec<usize>, Vec<Entry>);
+async fn deliver_groups(groups: Vec<Group>, mut failed: Vec<usize>) -> Vec<usize> {
+    for (child, positions, entries) in groups {
+        let left = crate::store::deliver(&child, &entries).await;
+        failed.extend(left.into_iter().map(|n| positions[n]));
+    }
+    failed.sort_unstable();
+    failed
+}
+/// append() can only report a prefix, so records delivered after a failed one repeat. Once a
+/// child fails, stop at the first failure instead, or a dead child would repeat them forever.
+#[derive(Default)]
+struct Degraded(std::sync::atomic::AtomicBool);
+impl Degraded {
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn set(&self, value: bool) {
+        self.0.store(value, std::sync::atomic::Ordering::Relaxed)
+    }
+    fn prefix(&self, failed: Vec<usize>, total: usize) -> usize {
+        self.set(!failed.is_empty());
+        failed.first().copied().unwrap_or(total)
+    }
 }
 #[derive(Default)]
 pub struct NullStore {
@@ -370,6 +403,15 @@ impl MultiStore {
 }
 #[async_trait]
 impl Store for MultiStore {
+    fn alert(&self) -> bool {
+        self.children.iter().any(|c| c.alert())
+    }
+    fn overloaded(&self, limit: u64) -> Option<String> {
+        self.children.iter().find_map(|c| c.overloaded(limit))
+    }
+    async fn drain(&self) -> Vec<Entry> {
+        drain_children(self.children.clone()).await
+    }
     fn counters(&self) -> HashMap<String, u64> {
         child_counters(self.children.clone())
     }
@@ -383,24 +425,23 @@ impl Store for MultiStore {
         maintain_children(self.children.clone()).await
     }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
-        // Per-record fan-out ensures any/all acknowledgments are a contiguous prefix.
+        // Each child acknowledges a contiguous prefix, so all = shortest, any = longest.
         // A retry can duplicate writes to children that succeeded before another failed.
-        let mut accepted = 0;
-        for entry in entries {
-            let mut successes = 0;
-            for child in &self.children {
-                match child.append(std::slice::from_ref(entry)).await {
-                    Ok(1) => successes += 1,
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "multi child failed"),
+        let mut shortest = entries.len();
+        let mut longest = 0;
+        for child in &self.children {
+            let n = match child.append(entries).await {
+                Ok(n) if n <= entries.len() => n,
+                Ok(_) => 0,
+                Err(e) => {
+                    tracing::warn!(error = %e, "multi child failed");
+                    0
                 }
-            }
-            if (self.all && successes != self.children.len()) || (!self.all && successes == 0) {
-                break;
-            }
-            accepted += 1;
+            };
+            shortest = shortest.min(n);
+            longest = longest.max(n);
         }
-        Ok(accepted)
+        Ok(if self.all { shortest } else { longest })
     }
 }
 
@@ -451,10 +492,9 @@ pub fn safe_category(category: &str) -> String {
 #[async_trait]
 impl Store for CategoryStore {
     fn counters(&self) -> HashMap<String, u64> {
-        self.children.try_lock().map_or_else(
-            |_| HashMap::new(),
-            |c| child_counters(c.values().cloned().collect::<Vec<_>>()),
-        )
+        self.children
+            .try_lock()
+            .map_or_else(|_| HashMap::new(), |children| category_counters(&children))
     }
     fn pending(&self) -> u64 {
         self.children
@@ -468,7 +508,9 @@ impl Store for CategoryStore {
     }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
         let mut accepted = 0;
-        for entry in entries {
+        // Runs of one category share a write; the ACK remains an ordered prefix.
+        for run in entries.chunk_by(|a, b| a.category == b.category) {
+            let entry = &run[0];
             let attempt = async {
                 let child = {
                     let mut children = self.children.lock().await;
@@ -503,12 +545,15 @@ impl Store for CategoryStore {
                         child
                     }
                 };
-                child.append(std::slice::from_ref(entry)).await
+                child.append(run).await
             }
             .await;
             match attempt {
-                Ok(1) => accepted += 1,
-                Ok(_) => break,
+                Ok(n) if n == run.len() => accepted += n,
+                Ok(n) => {
+                    accepted += n.min(run.len());
+                    break;
+                }
                 Err(e) if accepted == 0 => return Err(e),
                 Err(_) => break,
             }
@@ -587,17 +632,18 @@ impl Store for ThriftFileStore {
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
         let mut current = self.current.lock().await;
         let mut accepted = 0;
-        for entry in entries {
+        let valid = |payload: &[u8]| {
+            !payload.is_empty()
+                && payload.len() <= u32::MAX as usize
+                && payload.len() + 4 <= self.chunk
+        };
+        while accepted < entries.len() {
             // TFileTransport writes native-endian uint32 event length, raw payload,
             // zero-padding to prevent events crossing 16 MiB chunk boundaries.
-            let payload = entry.payload();
-            if payload.is_empty()
-                || payload.len() > u32::MAX as usize
-                || payload.len() + 4 > self.chunk
-            {
+            if !valid(entries[accepted].payload()) {
                 break;
             }
-            let length = payload.len() + 4;
+            let length = entries[accepted].payload().len() + 4;
             let result = async {
                 if current
                     .as_ref()
@@ -607,11 +653,25 @@ impl Store for ThriftFileStore {
                 }
                 let f = current.as_mut().unwrap();
                 let old = f.size;
-                let remaining = self.chunk - f.size as usize % self.chunk;
-                let pad = if remaining < length { remaining } else { 0 };
-                let mut bytes = vec![0; pad];
-                bytes.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
-                bytes.extend_from_slice(payload);
+                let mut bytes = Vec::new();
+                let mut n = 0;
+                // One durable sync per batch/file, not one per record.
+                for entry in &entries[accepted..] {
+                    let payload = entry.payload();
+                    let size = old + bytes.len() as u64;
+                    if !valid(payload)
+                        || (size > 0 && size + payload.len() as u64 + 4 > self.max_size)
+                    {
+                        break;
+                    }
+                    let remaining = self.chunk - size as usize % self.chunk;
+                    if remaining < payload.len() + 4 {
+                        bytes.resize(bytes.len() + remaining, 0);
+                    }
+                    bytes.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+                    bytes.extend_from_slice(payload);
+                    n += 1;
+                }
                 if let Err(e) = async {
                     f.file.write_all(&bytes).await?;
                     f.file.sync_data().await
@@ -623,16 +683,14 @@ impl Store for ThriftFileStore {
                     return Err(anyhow::anyhow!(e));
                 }
                 f.size += bytes.len() as u64;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(n)
             }
             .await;
-            if let Err(e) = result {
-                if accepted == 0 {
-                    return Err(e);
-                }
-                break;
+            match result {
+                Ok(n) => accepted += n,
+                Err(e) if accepted == 0 => return Err(e),
+                Err(_) => break,
             }
-            accepted += 1;
         }
         Ok(accepted)
     }
@@ -644,6 +702,7 @@ pub struct BucketStore {
     delimiter: String,
     remove: bool,
     range: u64,
+    degraded: Degraded,
 }
 impl BucketStore {
     pub async fn new(
@@ -672,6 +731,7 @@ impl BucketStore {
             delimiter,
             remove,
             range: 0,
+            degraded: Degraded::default(),
         })
     }
     pub async fn from_configs(
@@ -691,6 +751,7 @@ impl BucketStore {
             delimiter,
             remove,
             range,
+            degraded: Degraded::default(),
         })
     }
     fn bucket(&self, message: &[u8]) -> usize {
@@ -699,15 +760,35 @@ impl BucketStore {
             return rand::random::<u64>() as usize % count + 1;
         }
         let number = |bytes: &[u8]| -> u64 {
+            // atol semantics: optional sign, saturating, negative values wrap to unsigned.
             let key = String::from_utf8_lossy(bytes);
-            key.trim_start()
-                .split(|c: char| !c.is_ascii_digit())
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
+            let key = key.trim_start();
+            let (negative, digits) = match key.as_bytes().first() {
+                Some(b'-') => (true, &key[1..]),
+                Some(b'+') => (false, &key[1..]),
+                _ => (false, key),
+            };
+            let digits = digits.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            let value = if digits.is_empty() {
+                0
+            } else {
+                digits.parse::<i64>().unwrap_or(i64::MAX)
+            };
+            (if negative { -value } else { value }) as u64
+        };
+        // strtoul semantics: a larger range than atol.
+        let unsigned = |bytes: &[u8]| -> u64 {
+            let key = String::from_utf8_lossy(bytes);
+            let digits = key.trim_start().trim_start_matches('+');
+            let digits = digits.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            match digits.parse::<u64>() {
+                Ok(value) => value,
+                Err(_) if digits.is_empty() => number(bytes),
+                Err(_) => u64::MAX,
+            }
         };
         if self.kind == "context_log" {
-            let key = message.split(|b| *b == 1).nth(3).map(number).unwrap_or(0) as u32;
+            let key = message.split(|b| *b == 1).nth(3).map(unsigned).unwrap_or(0) as u32;
             return if key == 0 {
                 0
             } else {
@@ -721,30 +802,59 @@ impl BucketStore {
         else {
             return 0;
         };
-        let key = &message[..end];
+        // A C string: it ends at the first NUL.
+        let key = message[..end].split(|b| *b == 0).next().unwrap();
         if key.is_empty() {
             return 0;
         }
         if self.kind == "key_range" {
-            return ((number(key) % self.range) as u128 * count as u128 / self.range as u128)
-                as usize
-                + 1;
+            // In floating point like the original, whose rounding decides at range boundaries.
+            let position = (number(key) % self.range) as f64 / self.range as f64;
+            return (position * count as f64) as usize + 1;
         }
         if self.kind == "key_modulo" {
             return (number(key) % count as u64) as usize + 1;
         }
-        let hash = key
-            .iter()
-            .copied()
-            .take_while(|b| *b != 0)
-            .fold(5381u32, |h, b| {
-                h.wrapping_mul(33).wrapping_add(b as i8 as i32 as u32)
-            });
+        let hash = key.iter().copied().fold(5381u32, |h, b| {
+            h.wrapping_mul(33).wrapping_add(b as i8 as i32 as u32)
+        });
         hash as usize % count + 1
+    }
+}
+impl BucketStore {
+    /// The bucket of each record, and the record as that bucket stores it.
+    fn route(&self, entries: &[Entry]) -> Vec<(usize, Entry)> {
+        let mut routed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let n = self.bucket(entry.payload());
+            let mut entry = entry.clone();
+            if self.remove {
+                let delimiter = self.delimiter.as_bytes();
+                if let Some(end) = entry
+                    .payload()
+                    .windows(delimiter.len())
+                    .position(|w| w == delimiter)
+                {
+                    let bytes = entry.payload()[end + delimiter.len()..].to_vec();
+                    entry.set_payload(bytes);
+                }
+            }
+            routed.push((n, entry));
+        }
+        routed
     }
 }
 #[async_trait]
 impl Store for BucketStore {
+    fn alert(&self) -> bool {
+        self.children.iter().any(|c| c.alert())
+    }
+    fn overloaded(&self, limit: u64) -> Option<String> {
+        self.children.iter().find_map(|c| c.overloaded(limit))
+    }
+    async fn drain(&self) -> Vec<Entry> {
+        drain_children(self.children.clone()).await
+    }
     fn counters(&self) -> HashMap<String, u64> {
         child_counters(self.children.clone())
     }
@@ -757,28 +867,42 @@ impl Store for BucketStore {
     async fn maintenance(&self) -> Result<()> {
         maintain_children(self.children.clone()).await
     }
+    fn composite(&self) -> bool {
+        true
+    }
+    async fn append_each(&self, entries: &[Entry]) -> Vec<usize> {
+        let mut groups: Vec<Group> = self
+            .children
+            .iter()
+            .map(|child| (child.clone(), Vec::new(), Vec::new()))
+            .collect();
+        for (position, (bucket, entry)) in self.route(entries).into_iter().enumerate() {
+            groups[bucket].1.push(position);
+            groups[bucket].2.push(entry);
+        }
+        groups.retain(|group| !group.1.is_empty());
+        deliver_groups(groups, Vec::new()).await
+    }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
+        if !self.degraded.get() {
+            let failed = self.append_each(entries).await;
+            return Ok(self.degraded.prefix(failed, entries.len()));
+        }
+        let routed = self.route(entries);
         let mut accepted = 0;
-        for entry in entries {
-            let n = self.bucket(entry.payload());
-            let mut entry = entry.clone();
-            if self.remove && n != 0 {
-                let delimiter = self.delimiter.as_bytes();
-                if let Some(end) = entry
-                    .payload()
-                    .windows(delimiter.len())
-                    .position(|w| w == delimiter)
-                {
-                    let bytes = entry.payload()[end + delimiter.len()..].to_vec();
-                    entry.message = String::from_utf8_lossy(&bytes).into_owned();
-                    entry.message_bytes = bytes;
+        // Runs for one bucket share a write while the ACK remains an ordered prefix.
+        for run in routed.chunk_by(|a, b| a.0 == b.0) {
+            let batch: Vec<Entry> = run.iter().map(|(_, e)| e.clone()).collect();
+            match self.children[run[0].0].append(&batch).await {
+                Ok(n) if n == batch.len() => accepted += n,
+                Ok(n) if n < batch.len() => {
+                    accepted += n;
+                    break;
                 }
-            }
-            match self.children[n].append(&[entry]).await {
-                Ok(1) => accepted += 1,
                 _ => break,
             }
         }
+        self.degraded.set(accepted < entries.len());
         Ok(accepted)
     }
 }
@@ -786,7 +910,10 @@ impl Store for BucketStore {
 pub struct DynamicStore {
     model: StoreConfig,
     limit: usize,
-    children: Mutex<HashMap<String, Arc<dyn Store>>>,
+    /// Never held across I/O, so counters stay accurate while a child is created.
+    children: parking_lot::RwLock<HashMap<String, Arc<dyn Store>>>,
+    create: Mutex<()>,
+    degraded: Degraded,
 }
 impl DynamicStore {
     pub async fn new(model: StoreConfig, limit: usize) -> Result<Self> {
@@ -811,7 +938,12 @@ impl DynamicStore {
                     if safe_category(&category) != category {
                         bail!("legacy category requires explicit safe path migration: {category}");
                     }
-                    let mut data = tokio::fs::read_dir(file.path()).await?;
+                    let dir = legacy_sub_directory(&model)
+                        .map_or_else(|| file.path(), |sub| file.path().join(sub));
+                    if !tokio::fs::try_exists(&dir).await? {
+                        continue;
+                    }
+                    let mut data = tokio::fs::read_dir(dir).await?;
                     let mut found = false;
                     while let Some(child) = data.next_entry().await? {
                         if child.file_name().to_str().is_some_and(|n| {
@@ -849,13 +981,47 @@ impl DynamicStore {
         Ok(Self {
             model,
             limit,
-            children: Mutex::new(children),
+            children: parking_lot::RwLock::new(children),
+            create: Mutex::new(()),
+            degraded: Degraded::default(),
         })
+    }
+}
+/// Category copies keep `sub_directory` below the category directory.
+fn legacy_sub_directory(model: &StoreConfig) -> Option<String> {
+    match model {
+        StoreConfig::LegacyBuffer { options, .. } => Some(options.secondary.sub_directory.clone()),
+        StoreConfig::Queue { store, .. } | StoreConfig::BestEffort { store, .. } => {
+            legacy_sub_directory(store)
+        }
+        StoreConfig::Multi { stores, .. } => stores.iter().find_map(legacy_sub_directory),
+        StoreConfig::BucketTree { buckets, .. } => buckets.iter().find_map(legacy_sub_directory),
+        _ => None,
+    }
+}
+fn writes_legacy_files(model: &StoreConfig) -> bool {
+    match model {
+        StoreConfig::LegacyFile { .. } | StoreConfig::LegacyBuffer { .. } => true,
+        StoreConfig::Category { model, .. } => writes_legacy_files(model),
+        StoreConfig::Failover {
+            primary, secondary, ..
+        } => writes_legacy_files(primary) || writes_legacy_files(secondary),
+        StoreConfig::Multi { stores, .. }
+        | StoreConfig::BucketTree {
+            buckets: stores, ..
+        } => stores.iter().any(writes_legacy_files),
+        _ => false,
     }
 }
 fn has_legacy_secondary(model: &StoreConfig) -> bool {
     match model {
         StoreConfig::LegacyBuffer { .. } => true,
+        StoreConfig::Queue { store, .. }
+        | StoreConfig::BestEffort { store, .. }
+        | StoreConfig::Shared { store, .. } => has_legacy_secondary(store),
+        StoreConfig::Failover {
+            primary, secondary, ..
+        } => has_legacy_secondary(primary) || has_legacy_secondary(secondary),
         StoreConfig::Multi { stores, .. } => stores.iter().any(has_legacy_secondary),
         StoreConfig::BucketTree { buckets, .. } => buckets.iter().any(has_legacy_secondary),
         _ => false,
@@ -864,7 +1030,16 @@ fn has_legacy_secondary(model: &StoreConfig) -> bool {
 fn dynamic_spools(model: &StoreConfig) -> Vec<PathBuf> {
     match model {
         StoreConfig::Buffered { spill_dir, .. } => vec![spill_dir.clone()],
+        StoreConfig::Queue { store, .. }
+        | StoreConfig::BestEffort { store, .. }
+        | StoreConfig::Shared { store, .. } => dynamic_spools(store),
         StoreConfig::LegacyBuffer { options, .. } => vec![options.secondary.path.clone()],
+        StoreConfig::Failover {
+            primary, secondary, ..
+        } => [primary, secondary]
+            .iter()
+            .flat_map(|s| dynamic_spools(s))
+            .collect(),
         StoreConfig::Multi { stores, .. } => stores.iter().flat_map(dynamic_spools).collect(),
         StoreConfig::BucketTree { buckets, .. } => {
             buckets.iter().flat_map(dynamic_spools).collect()
@@ -892,7 +1067,7 @@ async fn persist_category(model: &StoreConfig, category: &str) -> Result<()> {
     }
     Ok(())
 }
-fn category_model(model: &StoreConfig, category: &str) -> StoreConfig {
+pub fn category_model(model: &StoreConfig, category: &str) -> StoreConfig {
     let mut model = model.clone();
     let safe = safe_category(category);
     match &mut model {
@@ -919,6 +1094,24 @@ fn category_model(model: &StoreConfig, category: &str) -> StoreConfig {
             **primary = category_model(primary, category);
             spill_dir.push(&safe);
         }
+        StoreConfig::Queue { store, .. }
+        | StoreConfig::BestEffort { store, .. }
+        | StoreConfig::Shared { store, .. } => **store = category_model(store, category),
+        StoreConfig::Failover {
+            primary, secondary, ..
+        } => {
+            **primary = category_model(primary, category);
+            **secondary = category_model(secondary, category);
+        }
+        // A category store inside a category copy nests both directories in the original.
+        StoreConfig::Category { model, .. } if writes_legacy_files(model) => {
+            **model = category_model(model, category)
+        }
+        StoreConfig::ThriftNetwork { options, .. } => {
+            if let Some(updater) = &mut options.updater {
+                updater.category = category.into();
+            }
+        }
         StoreConfig::BucketTree { buckets, .. } => {
             for child in buckets {
                 *child = category_model(child, category);
@@ -933,57 +1126,128 @@ fn category_model(model: &StoreConfig, category: &str) -> StoreConfig {
     }
     model
 }
+impl DynamicStore {
+    /// The store of a category, created on first use; None above the category limit.
+    async fn child(&self, category: &str) -> Result<Option<Arc<dyn Store>>> {
+        let known = self.children.read().get(category).cloned();
+        if known.is_some() {
+            return Ok(known);
+        }
+        let _create = self.create.lock().await;
+        let known = self.children.read().get(category).cloned();
+        if known.is_some() {
+            return Ok(known);
+        }
+        if self.children.read().len() >= self.limit {
+            return Ok(None);
+        }
+        persist_category(&self.model, category).await?;
+        let child = build_store(&category_model(&self.model, category)).await?;
+        self.children.write().insert(category.into(), child.clone());
+        Ok(Some(child))
+    }
+}
 #[async_trait]
 impl Store for DynamicStore {
-    fn counters(&self) -> HashMap<String, u64> {
-        self.children.try_lock().map_or_else(
-            |_| HashMap::new(),
-            |c| child_counters(c.values().cloned().collect::<Vec<_>>()),
-        )
+    fn alert(&self) -> bool {
+        self.children.read().values().any(|c| c.alert())
     }
-    fn pending(&self) -> u64 {
-        self.children
-            .try_lock()
-            .map_or(0, |children| children.values().map(|c| c.pending()).sum())
-    }
-    fn pending_bytes(&self) -> u64 {
-        self.children.try_lock().map_or(0, |children| {
-            children.values().map(|c| c.pending_bytes()).sum()
+    fn overloaded(&self, limit: u64) -> Option<String> {
+        self.children.read().iter().find_map(|(name, child)| {
+            let inner = child.overloaded(limit)?;
+            Some(if inner.is_empty() {
+                name.clone()
+            } else {
+                inner
+            })
         })
     }
+    fn written(&self) -> Option<u64> {
+        // Children share one model, so either all of them report or none does.
+        let children = self.children.read();
+        children
+            .values()
+            .filter_map(|c| c.written())
+            .reduce(|a, b| a + b)
+    }
+    async fn drain(&self) -> Vec<Entry> {
+        let children: Vec<_> = self.children.read().values().cloned().collect();
+        drain_children(children).await
+    }
+    fn counters(&self) -> HashMap<String, u64> {
+        category_counters(&self.children.read())
+    }
+    fn pending(&self) -> u64 {
+        self.children.read().values().map(|c| c.pending()).sum()
+    }
+    fn pending_bytes(&self) -> u64 {
+        self.children
+            .read()
+            .values()
+            .map(|c| c.pending_bytes())
+            .sum()
+    }
     async fn maintenance(&self) -> Result<()> {
-        let children: Vec<_> = self.children.lock().await.values().cloned().collect();
+        let children: Vec<_> = self.children.read().values().cloned().collect();
         maintain_children(children).await
     }
+    fn composite(&self) -> bool {
+        true
+    }
+    async fn append_each(&self, entries: &[Entry]) -> Vec<usize> {
+        let mut order: Vec<&str> = Vec::new();
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let known = positions.entry(&entry.category).or_insert_with(|| {
+                order.push(&entry.category);
+                Vec::new()
+            });
+            known.push(position);
+        }
+        let mut groups = Vec::new();
+        let mut failed = Vec::new();
+        for category in order {
+            let positions = positions.remove(category).unwrap_or_default();
+            match self.child(category).await {
+                Ok(Some(child)) => {
+                    let batch = positions.iter().map(|&n| entries[n].clone()).collect();
+                    groups.push((child, positions, batch));
+                }
+                Ok(None) => failed.extend(positions),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), category, "category store failed");
+                    failed.extend(positions);
+                }
+            }
+        }
+        deliver_groups(groups, failed).await
+    }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
+        if !self.degraded.get() && entries.iter().any(|e| e.category != entries[0].category) {
+            let failed = self.append_each(entries).await;
+            return Ok(self.degraded.prefix(failed, entries.len()));
+        }
         let mut accepted = 0;
-        for entry in entries {
+        // Runs of one category share a write; the ACK remains an ordered prefix.
+        for run in entries.chunk_by(|a, b| a.category == b.category) {
             let attempt = async {
-                let child = {
-                    let mut children = self.children.lock().await;
-                    if let Some(child) = children.get(&entry.category) {
-                        child.clone()
-                    } else {
-                        if children.len() >= self.limit {
-                            return Ok(0);
-                        }
-                        persist_category(&self.model, &entry.category).await?;
-                        let child =
-                            build_store(&category_model(&self.model, &entry.category)).await?;
-                        children.insert(entry.category.clone(), child.clone());
-                        child
-                    }
-                };
-                child.append(std::slice::from_ref(entry)).await
+                match self.child(&run[0].category).await? {
+                    Some(child) => child.append(run).await,
+                    None => Ok(0),
+                }
             }
             .await;
             match attempt {
-                Ok(1) => accepted += 1,
-                Ok(_) => break,
+                Ok(n) if n == run.len() => accepted += n,
+                Ok(n) => {
+                    accepted += n.min(run.len());
+                    break;
+                }
                 Err(e) if accepted == 0 => return Err(e),
                 Err(_) => break,
             }
         }
+        self.degraded.set(accepted < entries.len());
         Ok(accepted)
     }
 }
@@ -1048,6 +1312,12 @@ mod tests {
         let modulo =
             BucketStore::from_configs(&configs, "key_modulo".into(), ":".into(), false, 0).await?;
         assert_eq!(modulo.bucket(b"123:payload"), 4);
+        assert_eq!(modulo.bucket(b"\x00123:payload"), 0);
+        let configs = vec![StoreConfig::Null; 101];
+        let range =
+            BucketStore::from_configs(&configs, "key_range".into(), ":".into(), false, 100).await?;
+        assert_eq!(range.bucket(b"28:x"), 29);
+        assert_eq!(range.bucket(b"29:x"), 29); // 0.29 * 100 is below 29 in the original.
         Ok(())
     }
 }

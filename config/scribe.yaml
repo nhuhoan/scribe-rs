@@ -7,6 +7,9 @@ listen_addr: "0.0.0.0:50051"
 # Apache Thrift listener (TBinaryProtocol + TFramedTransport)
 # Classic Scribe used port 1463. Leave empty / comment out to disable.
 thrift_listen_addr: "0.0.0.0:1463"
+# Thrift has no authentication. Who may call fb303 shutdown/reinitialize/setOption:
+# loopback (default), any (original Scribe behavior) or none.
+thrift_admin: loopback
 
 # Prometheus metrics
 metrics_addr: "0.0.0.0:9090"

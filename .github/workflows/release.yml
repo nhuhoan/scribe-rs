@@ -32,11 +32,13 @@ jobs:
 
   build:
     needs: validate
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    # glibc 2.34 + OpenSSL 3: binaries run on RHEL/Rocky/Alma 9 and newer distributions.
+    container: almalinux:9
     steps:
-      - uses: actions/checkout@v4
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+        run: dnf install -y gcc make git tar gzip findutils python3 pkgconf-pkg-config openssl-devel
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -45,6 +47,14 @@ jobs:
           key: release-linux-x86_64
       - name: Build release binaries
         run: cargo build --locked --release --bins --target x86_64-unknown-linux-gnu
+      - name: Verify glibc baseline
+        run: |
+          set -euo pipefail
+          for bin in scribe-rs scribe-client; do
+            newest=$(grep -aoE 'GLIBC_2\.[0-9]+' "target/x86_64-unknown-linux-gnu/release/$bin" | sort -Vu | tail -1)
+            echo "$bin requires $newest"
+            [ "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" = GLIBC_2.34 ]
+          done
       - name: Smoke test release binaries
         env:
           SCRIBE_BIN_DIR: target/x86_64-unknown-linux-gnu/release
@@ -58,8 +68,11 @@ jobs:
           mkdir -p "dist/$name/bin"
           cp target/x86_64-unknown-linux-gnu/release/scribe-rs "dist/$name/bin/"
           cp target/x86_64-unknown-linux-gnu/release/scribe-client "dist/$name/bin/"
-          cp README.md LICENSE NOTICE "dist/$name/"
+          cp README.md CHANGELOG.md LICENSE NOTICE "dist/$name/"
           cp -r config proto thrift "dist/$name/"
+          mkdir "dist/$name/scripts" "dist/$name/deploy"
+          cp scripts/migrate-scribe-buffer.py "dist/$name/scripts/"
+          cp -r deploy/grafana "dist/$name/deploy/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           sha256sum "$name.tar.gz" > SHA256SUMS
@@ -95,10 +108,14 @@ jobs:
           cat > /tmp/release-notes.md <<'NOTES'
           Linux x86_64 binaries for scribe-rs and scribe-client, built with native HDFS support.
 
-          Requirements: Linux x86_64, glibc 2.35 or newer, OpenSSL 3, and system CA certificates. Kerberos deployments additionally need the system GSSAPI/Kerberos runtime and cluster credentials.
+          Requirements: Linux x86_64, glibc 2.34 or newer (RHEL/Rocky/Alma 9, Ubuntu 22.04, Debian 12), OpenSSL 3, and system CA certificates. Kerberos deployments additionally need the system GSSAPI/Kerberos runtime and cluster credentials.
 
           Extract the archive, then run `bin/scribe-rs --config config/scribe.yaml`. Verify the download with `sha256sum --check SHA256SUMS`.
 
+          Read CHANGELOG.md before upgrading: defaults can change between 0.x versions.
+
           The archive includes configuration examples, protocol definitions, README, license and notices. See the README for compatibility boundaries and delivery semantics.
           NOTES
-          gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS --verify-tag --title "scribe-rs $RELEASE_TAG" --notes-file /tmp/release-notes.md
+          flags=()
+          case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS "${flags[@]}" --verify-tag --title "scribe-rs $RELEASE_TAG" --notes-file /tmp/release-notes.md

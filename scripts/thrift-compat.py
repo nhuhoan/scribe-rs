@@ -40,6 +40,14 @@ def log_args(p, payload=b'from-official-thrift'):
     p.writeFieldBegin('message', TType.STRING, 2); p.writeBinary(payload); p.writeFieldEnd()
     p.writeFieldStop(); p.writeStructEnd(); p.writeListEnd(); p.writeFieldEnd()
 
+def stored(expected):
+    # The original acknowledges from memory; max_write_interval (1 s) bounds the delay.
+    file = root / 'logs/compat/compat_00000'
+    for _ in range(100):
+        if file.exists() and file.read_bytes() == expected: return
+        time.sleep(0.05)
+    raise AssertionError(file.read_bytes() if file.exists() else 'missing')
+
 binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/scribe-rs').resolve()
 with tempfile.TemporaryDirectory(prefix='scribe-thrift-') as temp:
     root = pathlib.Path(temp); grpc, metrics, thrift = port(), port(), port()
@@ -66,19 +74,22 @@ add_newlines=1
                 except TTransport.TTransportException: time.sleep(0.05)
             else: raise RuntimeError('readiness timeout')
             p = TBinaryProtocol.TBinaryProtocol(transport)
-            assert call(p, 'getName') == 'scribe'
+            assert call(p, 'getName') == 'Scribe'
             assert call(p, 'getStatus') == 2
-            assert call(TBinaryProtocol.TBinaryProtocol(transport, strictWrite=False), 'getName') == 'scribe'
+            assert call(TBinaryProtocol.TBinaryProtocol(transport, strictWrite=False), 'getName') == 'Scribe'
             assert call(p, 'Log', log_args) == 0
             assert call(p, 'getCounters')['received good'] == 1
-            assert (root / 'logs/compat/compat_00000').read_text() == 'from-official-thrift\n'
+            stored(b'from-official-thrift\n')
             assert call(p, 'Log', lambda p: log_args(p, b'\xff\x00binary')) == 0
-            assert (root / 'logs/compat/compat_00000').read_bytes() == b'from-official-thrift\n\xff\x00binary\n'
+            stored(b'from-official-thrift\n\xff\x00binary\n')
             call(p, 'reinitialize', oneway=True)
             assert call(p, 'getStatus') == 2
+            # Still queued in memory: a graceful shutdown must write it.
+            assert call(p, 'Log', lambda p: log_args(p, b'last')) == 0
             call(p, 'shutdown', oneway=True)
             transport.close()
             assert server.wait(timeout=10) == 0
+            stored(b'from-official-thrift\n\xff\x00binary\nlast\n')
         finally:
             if server.poll() is None:
                 server.terminate()

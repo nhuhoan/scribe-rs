@@ -27,6 +27,7 @@ jobs:
       - run: pip install thrift
       - run: python scripts/thrift-compat.py
       - run: python scripts/crash-recovery.py
+      - run: python scripts/resilience.py target/debug
       - run: sudo apt-get update && sudo apt-get install -y libthrift-dev libboost-dev
       - run: g++ -std=c++17 tests/thrift-file-reader.cpp -lthrift -o /tmp/thrift-file-reader
       - run: python scripts/thrift-file-compat.py /tmp/thrift-file-reader

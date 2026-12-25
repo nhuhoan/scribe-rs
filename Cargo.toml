@@ -1,6 +1,6 @@
 [package]
 name = "scribe-rs"
-version = "0.3.0"
+version = "0.4.0-beta.1"
 edition = "2021"
 description = "Rust log aggregation with Scribe compatibility, Thrift, gRPC, durable buffering, and HDFS"
 repository = "https://github.com/nhuhoan/scribe-rs"
@@ -17,8 +17,9 @@ native-hdfs = ["dep:hdfs-native"]
 
 [dependencies]
 tokio = { version = "1.36", features = ["full"] }
-tonic = { version = "0.11", features = ["tls", "tls-roots"] }
-prost = "0.12"
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic-prost = "0.14"
+prost = "0.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1.0"
@@ -37,11 +38,14 @@ openssl = "0.10"
 parking_lot = "0.12"
 tokio-stream = { version = "0.1", features = ["net"] }
 clap = { version = "4.4", features = ["derive"] }
-metrics = "0.22"
-metrics-exporter-prometheus = "0.13"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net", "process", "system"] }
 
 [build-dependencies]
-tonic-build = "0.11"
+tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [[bin]]

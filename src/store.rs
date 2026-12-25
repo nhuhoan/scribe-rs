@@ -16,6 +16,15 @@ use tokio::sync::Mutex;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::{error, warn};
 
+/// Bounds for one group commit; they stay below the default limits of an upstream.
+const MAX_GROUP_ENTRIES: usize = 4096;
+const MAX_GROUP_BYTES: usize = 2 * 1024 * 1024;
+/// Longest unthrottled replay pass.
+const MAX_DRAIN: Duration = Duration::from_secs(5);
+/// Journal bytes combined into one replay; JSON is larger than the wire format, so this
+/// stays below the default 4 MiB frame limit of an upstream.
+const MAX_REPLAY_BYTES: u64 = 2 * 1024 * 1024;
+
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn unique_name(prefix: &str, extension: &str) -> String {
     format!(
@@ -36,6 +45,19 @@ pub struct Entry {
     pub timestamp_ms: i64,
 }
 impl Entry {
+    /// Keeps a payload once: as text if it is UTF-8, otherwise as bytes plus readable text.
+    pub fn set_payload(&mut self, payload: Vec<u8>) {
+        match String::from_utf8(payload) {
+            Ok(text) => {
+                self.message = text;
+                self.message_bytes = Vec::new();
+            }
+            Err(e) => {
+                self.message = String::from_utf8_lossy(e.as_bytes()).into_owned();
+                self.message_bytes = e.into_bytes();
+            }
+        }
+    }
     pub fn payload(&self) -> &[u8] {
         if self.message_bytes.is_empty() {
             self.message.as_bytes()
@@ -57,10 +79,16 @@ impl Entry {
             if self.message_bytes.is_empty() {
                 escape(&self.message)
             } else {
-                self.message_bytes
-                    .iter()
-                    .map(|b| format!("\\x{b:02x}"))
-                    .collect()
+                // Keep text readable; only bytes that are not UTF-8 become \xNN. A literal
+                // backslash is doubled by escape(), so the encoding stays reversible.
+                let mut text = String::with_capacity(self.message_bytes.len());
+                for chunk in self.message_bytes.utf8_chunks() {
+                    text.push_str(&escape(chunk.valid()));
+                    for b in chunk.invalid() {
+                        text.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                text
             },
             serde_json::to_string(&self.metadata).expect("string map serializes")
         )
@@ -81,6 +109,10 @@ impl Entry {
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn append(&self, entries: &[Entry]) -> Result<usize>;
+    /// Takes over all records without waiting or copying, or returns them for append().
+    fn enqueue(&self, entries: Vec<Entry>) -> std::result::Result<(), Vec<Entry>> {
+        Err(entries)
+    }
     async fn maintenance(&self) -> Result<()> {
         Ok(())
     }
@@ -90,11 +122,66 @@ pub trait Store: Send + Sync {
     fn pending_bytes(&self) -> u64 {
         0
     }
+    /// Like append(), but returns the positions of the records not accepted: a composite store
+    /// can deliver records that follow a failed one.
+    async fn append_each(&self, entries: &[Entry]) -> Vec<usize> {
+        let accepted = match self.append(entries).await {
+            Ok(n) => n.min(entries.len()),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "store failed; keeping records");
+                0
+            }
+        };
+        (accepted..entries.len()).collect()
+    }
+    /// Distributes records over other stores, so it wants whole batches in append_each().
+    fn composite(&self) -> bool {
+        false
+    }
+    /// Keys are counter names, or "category\0name" for a store that serves several categories.
     fn counters(&self) -> HashMap<String, u64> {
         HashMap::new()
     }
-    fn written(&self) -> u64 {
-        0
+    /// Records confirmed by the final store, when that differs from accepted ones.
+    fn written(&self) -> Option<u64> {
+        None
+    }
+    /// Whether fb303 should report WARNING.
+    fn alert(&self) -> bool {
+        self.pending() > 0
+    }
+    /// Whether a memory queue holds more than `limit` bytes, and of which category (empty: the
+    /// category of the route itself).
+    fn overloaded(&self, _limit: u64) -> Option<String> {
+        None
+    }
+    /// Deliver in-memory queues before a stop or reload; returns undeliverable records.
+    async fn drain(&self) -> Vec<Entry> {
+        Vec::new()
+    }
+}
+
+/// Live store instances by identity.
+struct Registry(Mutex<Option<HashMap<String, std::sync::Weak<dyn Store>>>>);
+impl Registry {
+    const fn const_new(stores: Option<HashMap<String, std::sync::Weak<dyn Store>>>) -> Self {
+        Self(Mutex::const_new(stores))
+    }
+    /// Returns the live instance, or creates it and reports true.
+    async fn get<F: std::future::Future<Output = Result<Arc<dyn Store>>>>(
+        &self,
+        id: &str,
+        create: impl FnOnce() -> F,
+    ) -> Result<(Arc<dyn Store>, bool)> {
+        let mut stores = self.0.lock().await;
+        let stores = stores.get_or_insert_with(HashMap::new);
+        if let Some(store) = stores.get(id).and_then(std::sync::Weak::upgrade) {
+            return Ok((store, false));
+        }
+        stores.retain(|_, store| store.strong_count() > 0);
+        let store = create().await?;
+        stores.insert(id.into(), Arc::downgrade(&store));
+        Ok((store, true))
     }
 }
 
@@ -236,6 +323,36 @@ impl Store for FileStore {
     }
 }
 
+/// One request to a destination; keeps it below the default limits of an upstream.
+const MAX_REQUEST_ENTRIES: usize = 4096;
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// Hands a batch of any size to a store and returns the positions of the records not accepted.
+/// After a failure the rest is not tried: the destination may take a timeout per request.
+pub async fn deliver(store: &Arc<dyn Store>, entries: &[Entry]) -> Vec<usize> {
+    if store.composite() {
+        return store.append_each(entries).await;
+    }
+    let mut done = 0;
+    while done < entries.len() {
+        let mut end = done;
+        let mut bytes = 0;
+        while end < entries.len() && end - done < MAX_REQUEST_ENTRIES {
+            bytes += entries[end].payload().len();
+            if end > done && bytes > MAX_REQUEST_BYTES {
+                break;
+            }
+            end += 1;
+        }
+        let failed = store.append_each(&entries[done..end]).await;
+        if !failed.is_empty() {
+            let failed = failed.into_iter().map(|n| done + n);
+            return failed.chain(end..entries.len()).collect();
+        }
+        done = end;
+    }
+    Vec::new()
+}
+
 pub struct NetworkStore {
     client: ScribeClient<Channel>,
 }
@@ -263,7 +380,7 @@ impl NetworkStore {
             .connect_timeout(Duration::from_secs(*timeout_secs))
             .timeout(Duration::from_secs(*timeout_secs));
         if secure {
-            let mut config = ClientTlsConfig::new();
+            let mut config = ClientTlsConfig::new().with_enabled_roots();
             if let Some(domain) = domain {
                 config = config.domain_name(domain);
             }
@@ -311,6 +428,7 @@ impl Store for NetworkStore {
 struct SpoolBatch {
     path: PathBuf,
     count: usize,
+    bytes: u64,
 }
 struct BufferState {
     pending: VecDeque<SpoolBatch>,
@@ -319,16 +437,25 @@ struct BufferState {
     next_retry: std::time::Instant,
     retry_secs: u64,
 }
+struct Waiter {
+    entries: Vec<Entry>,
+    done: tokio::sync::oneshot::Sender<Result<usize>>,
+}
 /// Failed writes are journaled before ACK. Only a bounded batch is loaded into RAM.
 /// Successful replay deletes its journal; a crash before deletion can cause duplicates.
 pub struct BufferStore {
     primary: Arc<dyn Store>,
     _lock: std::fs::File,
     state: Mutex<BufferState>,
+    /// Serializes replay, which must not hold `state` while the destination is slow.
+    replay: Mutex<()>,
+    /// Appends waiting for `state`; its next holder commits them as one group.
+    waiting: parking_lot::Mutex<VecDeque<Waiter>>,
     chunk_size: usize,
     max_total: usize,
     spill_dir: PathBuf,
     buffered: AtomicU64,
+    bytes: AtomicU64,
     dropped: AtomicU64,
     flushed: AtomicU64,
     retry: RetryConfig,
@@ -352,6 +479,7 @@ impl BufferStore {
         fs2::FileExt::try_lock_exclusive(&lock)
             .context("spool directory already owned by another server")?;
         let (pending, count) = Self::scan(&spill_dir).await?;
+        let bytes = pending.iter().map(|b| b.bytes).sum();
         Ok(Self {
             primary,
             _lock: lock,
@@ -362,10 +490,13 @@ impl BufferStore {
                 next_retry: std::time::Instant::now(),
                 retry_secs: 0,
             }),
+            replay: Mutex::new(()),
+            waiting: Default::default(),
             chunk_size: max_memory.clamp(1, 256),
             max_total,
             spill_dir,
             buffered: AtomicU64::new(count as u64),
+            bytes: AtomicU64::new(bytes),
             dropped: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             retry: RetryConfig::default(),
@@ -406,7 +537,8 @@ impl BufferStore {
         let mut pending = VecDeque::new();
         let mut count = 0;
         for path in paths {
-            let entries: Vec<Entry> = serde_json::from_slice(&fs::read(&path).await?)
+            let data = fs::read(&path).await?;
+            let entries: Vec<Entry> = serde_json::from_slice(&data)
                 .with_context(|| format!("invalid spool {}", path.display()))?;
             if entries.is_empty() {
                 bail!("empty spool {}", path.display());
@@ -415,6 +547,7 @@ impl BufferStore {
             pending.push_back(SpoolBatch {
                 path,
                 count: entries.len(),
+                bytes: data.len() as u64,
             });
         }
         Ok((pending, count))
@@ -422,6 +555,8 @@ impl BufferStore {
     async fn reconcile(&self, state: &mut BufferState) -> Result<()> {
         if state.dirty {
             let (pending, count) = Self::scan(&self.spill_dir).await?;
+            self.bytes
+                .store(pending.iter().map(|b| b.bytes).sum(), Ordering::Relaxed);
             state.pending = pending;
             state.count = count;
             self.buffered.store(count as u64, Ordering::Relaxed);
@@ -441,51 +576,65 @@ impl BufferStore {
         self.dropped.load(Ordering::Relaxed)
     }
     pub fn flushed_count(&self) -> u64 {
-        if self.primary.written() > 0 {
-            self.primary.written()
-        } else {
-            self.flushed.load(Ordering::Relaxed)
-        }
+        self.primary
+            .written()
+            .unwrap_or_else(|| self.flushed.load(Ordering::Relaxed))
     }
     fn retry_later(&self, state: &mut BufferState, success: bool) {
-        let policy = &self.retry;
-        let interval = if policy.adaptive {
-            let old = state.retry_secs.max(policy.min_secs);
-            if success {
-                old.saturating_sub(2).max(policy.min_secs)
-            } else {
-                old.saturating_mul(1414).div_ceil(1000).min(policy.max_secs)
-            }
-        } else {
-            policy.interval_secs
-        };
-        state.retry_secs = interval;
-        let jitter = if policy.jitter_secs > 0 {
-            rand::random::<u64>() % (policy.jitter_secs + 1)
-        } else {
-            0
-        };
-        state.next_retry =
-            std::time::Instant::now() + Duration::from_secs(interval.saturating_add(jitter));
+        let delay = self.retry.next_delay(&mut state.retry_secs, success);
+        state.next_retry = std::time::Instant::now() + Duration::from_secs(delay);
     }
     pub async fn try_flush(&self) -> Result<usize> {
         self.primary.maintenance().await?;
-        let mut state = self.state.lock().await;
-        self.reconcile(&mut state).await?;
+        let _replay = self.replay.lock().await;
         let mut flushed = 0;
-        if std::time::Instant::now() < state.next_retry {
-            return Ok(0);
-        }
-        // Bound one flush pass; do not monopolize a recovered destination.
-        for _ in 0..self.retry.max_batches {
-            let Some(front) = state.pending.front() else {
-                state.dirty = false;
-                break;
+        let started = std::time::Instant::now();
+        // An explicit retry policy bounds each pass. Otherwise drain until caught up: a fixed
+        // number of batches per tick would let steady traffic grow the backlog forever. The
+        // time limit lets a waiting reload proceed.
+        let throttled = self.retry.interval_secs > 0 || self.retry.adaptive;
+        let mut pass = 0;
+        while if throttled {
+            pass < self.retry.max_batches
+        } else {
+            started.elapsed() < MAX_DRAIN
+        } {
+            let batches: Vec<(PathBuf, usize, u64)> = {
+                let mut state = self.state.lock().await;
+                self.reconcile(&mut state).await?;
+                if pass == 0 && std::time::Instant::now() < state.next_retry {
+                    return Ok(0);
+                }
+                // Combine small journals, which single-message clients produce.
+                let (mut count, mut bytes) = (0, 0);
+                state
+                    .pending
+                    .iter()
+                    .take_while(|b| {
+                        let first = count == 0;
+                        count += b.count;
+                        bytes += b.bytes;
+                        first || (count <= self.chunk_size && bytes <= MAX_REPLAY_BYTES)
+                    })
+                    .map(|b| (b.path.clone(), b.count, b.bytes))
+                    .collect()
             };
-            let path = front.path.clone();
-            let entries: Vec<Entry> = serde_json::from_slice(&fs::read(&path).await?)?;
+            if batches.is_empty() {
+                break;
+            }
+            pass += 1;
+            // `state` is released while the destination is contacted: the batches stay in
+            // `pending`, so concurrent appends journal behind them instead of waiting for a
+            // slow or hung destination. Only the replay lock holder removes batches.
+            let mut entries: Vec<Entry> = Vec::new();
+            for (path, _, _) in &batches {
+                let batch: Vec<Entry> = serde_json::from_slice(&fs::read(path).await?)?;
+                entries.extend(batch);
+            }
             self.replay_attempts.fetch_add(1, Ordering::Relaxed);
-            let n = match self.primary.append(&entries).await {
+            let result = self.primary.append(&entries).await;
+            let mut state = self.state.lock().await;
+            let n = match result {
                 Ok(n) => n,
                 Err(e) => {
                     self.retry_later(&mut state, false);
@@ -497,20 +646,37 @@ impl BufferStore {
             }
             if n == 0 {
                 self.retry_later(&mut state, false);
-                state.dirty = false;
                 break;
             }
-            state.dirty = true;
-            if n == entries.len() {
-                fs::remove_file(&path).await?;
-                sync_directory(&self.spill_dir).await?;
-                state.pending.pop_front();
-            } else {
-                atomic_json(&path, &entries[n..]).await?;
-                state.pending.front_mut().expect("front exists").count -= n;
+            self.reconcile(&mut state).await?;
+            state.dirty = true; // Any early return below rescans the directory.
+            let mut done = 0;
+            let mut freed = 0;
+            for (path, count, bytes) in &batches {
+                if state.pending.front().map(|b| &b.path) != Some(path) {
+                    bail!("replayed journal {} disappeared", path.display());
+                }
+                if done + count <= n {
+                    fs::remove_file(path).await?;
+                    state.pending.pop_front();
+                    done += count;
+                    freed += bytes;
+                    continue;
+                }
+                if done < n {
+                    let left = &entries[n..done + count];
+                    let size = atomic_json(path, left).await?;
+                    let front = state.pending.front_mut().expect("front exists");
+                    front.count = left.len();
+                    front.bytes = size;
+                    freed += bytes.saturating_sub(size);
+                }
+                break;
             }
+            sync_directory(&self.spill_dir).await?;
             state.count -= n;
             state.dirty = false;
+            self.bytes.fetch_sub(freed, Ordering::Relaxed);
             self.buffered.fetch_sub(n as u64, Ordering::Relaxed);
             self.flushed.fetch_add(n as u64, Ordering::Relaxed);
             metrics::counter!("scribe_entries_flushed_total").increment(n as u64);
@@ -532,24 +698,115 @@ impl Store for BufferStore {
         self.buffered_count()
     }
     fn pending_bytes(&self) -> u64 {
-        self.primary.pending_bytes()
-            + self.state.try_lock().map_or(0, |s| {
-                s.pending
-                    .iter()
-                    .filter_map(|b| std::fs::metadata(&b.path).ok().map(|m| m.len()))
-                    .sum()
-            })
+        self.primary.pending_bytes() + self.bytes.load(Ordering::Relaxed)
     }
-    fn written(&self) -> u64 {
-        self.flushed_count()
+    fn written(&self) -> Option<u64> {
+        Some(self.flushed_count())
+    }
+    fn alert(&self) -> bool {
+        self.buffered.load(Ordering::Relaxed) > 0 || self.primary.alert()
+    }
+    fn overloaded(&self, limit: u64) -> Option<String> {
+        self.primary.overloaded(limit)
+    }
+    async fn drain(&self) -> Vec<Entry> {
+        let mut left = self.primary.drain().await;
+        if !left.is_empty() {
+            let mut state = self.state.lock().await;
+            let journaled = match self.reconcile(&mut state).await {
+                Ok(()) => self.journal(&mut state, &left).await,
+                Err(e) => {
+                    warn!(error = %e, "cannot journal drained records");
+                    0
+                }
+            };
+            left.drain(..journaled);
+        }
+        left
     }
     async fn maintenance(&self) -> Result<()> {
         self.try_flush().await?;
         Ok(())
     }
+    fn enqueue(&self, entries: Vec<Entry>) -> std::result::Result<(), Vec<Entry>> {
+        // Records journaled earlier go first; append() keeps that order.
+        if self.buffered.load(Ordering::Acquire) > 0 {
+            return Err(entries);
+        }
+        let n = entries.len() as u64;
+        self.primary.enqueue(entries)?;
+        self.flushed.fetch_add(n, Ordering::Relaxed);
+        metrics::counter!("scribe_entries_flushed_total").increment(n);
+        Ok(())
+    }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
+        if let Ok(mut state) = self.state.try_lock() {
+            if self.waiting.lock().is_empty() {
+                return self.commit(&mut state, entries).await;
+            }
+        }
+        // Group commit: appends that arrive during a write share the next write and sync.
+        // Each caller is still acknowledged only after its own records are durable.
+        let (done, mut result) = tokio::sync::oneshot::channel();
+        self.waiting.lock().push_back(Waiter {
+            entries: entries.to_vec(),
+            done,
+        });
         let mut state = self.state.lock().await;
-        self.reconcile(&mut state).await?;
+        loop {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match result.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Closed) => bail!("group commit interrupted; retry"),
+                Err(TryRecvError::Empty) => self.commit_group(&mut state).await,
+            }
+        }
+    }
+}
+impl BufferStore {
+    async fn commit_group(&self, state: &mut BufferState) {
+        let mut entries = Vec::new();
+        let mut group = Vec::new();
+        {
+            let mut waiting = self.waiting.lock();
+            let mut bytes = 0;
+            while let Some(next) = waiting.front() {
+                bytes += next
+                    .entries
+                    .iter()
+                    .map(|e| e.payload().len())
+                    .sum::<usize>();
+                if !group.is_empty()
+                    && (entries.len() + next.entries.len() > MAX_GROUP_ENTRIES
+                        || bytes > MAX_GROUP_BYTES)
+                {
+                    break;
+                }
+                let Some(mut next) = waiting.pop_front() else {
+                    break;
+                };
+                group.push((next.entries.len(), next.done));
+                entries.append(&mut next.entries);
+            }
+        }
+        // The accepted prefix of the group maps back to a prefix for every member.
+        match self.commit(state, &entries).await {
+            Ok(mut accepted) => {
+                for (len, done) in group {
+                    let n = accepted.min(len);
+                    accepted -= n;
+                    let _ = done.send(Ok(n));
+                }
+            }
+            Err(e) => {
+                for (_, done) in group {
+                    let _ = done.send(Err(anyhow!("{e:#}")));
+                }
+            }
+        }
+    }
+    async fn commit(&self, state: &mut BufferState, entries: &[Entry]) -> Result<usize> {
+        self.reconcile(state).await?;
         let mut accepted = 0;
         // Preserve destination order: new records queue behind older failures.
         if state.pending.is_empty() {
@@ -563,19 +820,31 @@ impl Store for BufferStore {
                 Err(e) => warn!(error = %e, "primary failed; journal before ACK"),
             }
         }
+        accepted += self.journal(state, &entries[accepted..]).await;
+        let rejected = entries.len() - accepted;
+        self.dropped.fetch_add(rejected as u64, Ordering::Relaxed);
+        Ok(accepted)
+    }
+    /// Durably journals a prefix of `entries` and returns its length.
+    async fn journal(&self, state: &mut BufferState, entries: &[Entry]) -> usize {
+        let mut accepted = 0;
         let available = self.max_total.saturating_sub(state.count);
-        let queue_end = entries.len().min(accepted.saturating_add(available));
-        for chunk in entries[accepted..queue_end].chunks(self.chunk_size) {
+        for chunk in entries[..entries.len().min(available)].chunks(self.chunk_size) {
             let path = self.spill_dir.join(unique_name("spill", "json"));
             state.dirty = true;
-            if let Err(e) = atomic_json(&path, chunk).await {
-                warn!(error = %e, "spool write failed; records not acknowledged");
-                break;
-            }
+            let bytes = match atomic_json(&path, chunk).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warn!(error = %e, "spool write failed; records not acknowledged");
+                    break;
+                }
+            };
             state.pending.push_back(SpoolBatch {
                 path,
                 count: chunk.len(),
+                bytes,
             });
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
             state.count += chunk.len();
             state.dirty = false;
             self.buffered
@@ -584,10 +853,7 @@ impl Store for BufferStore {
             self.requeues
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
-        let rejected = entries.len() - accepted;
-        self.dropped.fetch_add(rejected as u64, Ordering::Relaxed);
-
-        Ok(accepted)
+        accepted
     }
 }
 
@@ -615,7 +881,8 @@ async fn sync_directory(path: &Path) -> Result<()> {
     directory.sync_all().await?;
     Ok(())
 }
-async fn atomic_json(path: &Path, entries: &[Entry]) -> Result<()> {
+/// Returns the size of the durable journal file.
+async fn atomic_json(path: &Path, entries: &[Entry]) -> Result<u64> {
     let temp = path.with_extension(unique_name("tmp", "pending"));
     let result = async {
         let mut f = OpenOptions::new()
@@ -623,10 +890,12 @@ async fn atomic_json(path: &Path, entries: &[Entry]) -> Result<()> {
             .create_new(true)
             .open(&temp)
             .await?;
-        f.write_all(&serde_json::to_vec(entries)?).await?;
+        let data = serde_json::to_vec(entries)?;
+        f.write_all(&data).await?;
         f.sync_all().await?;
         fs::rename(&temp, path).await?;
-        sync_directory(path.parent().context("spool parent missing")?).await
+        sync_directory(path.parent().context("spool parent missing")?).await?;
+        Ok(data.len() as u64)
     }
     .await;
     if result.is_err() {
@@ -644,6 +913,50 @@ pub fn build_store(cfg: &StoreConfig) -> BuildFuture<'_> {
             StoreConfig::File { .. } => Arc::new(FileStore::new(cfg).await?),
             StoreConfig::Network { .. } => Arc::new(NetworkStore::new(cfg).await?),
             StoreConfig::Null => Arc::new(NullStore::default()),
+            StoreConfig::Queue {
+                store,
+                target_write_size,
+                max_write_interval_secs,
+                pause_replay_bytes,
+                must_succeed,
+                quiet,
+            } => Arc::new(crate::queue::QueuedStore::new(
+                build_store(store).await?,
+                crate::queue::Options {
+                    target: *target_write_size,
+                    interval: Duration::from_secs(*max_write_interval_secs),
+                    pause_replay_bytes: *pause_replay_bytes,
+                    must_succeed: *must_succeed,
+                    quiet: *quiet,
+                },
+            )),
+            StoreConfig::Failover {
+                primary,
+                secondary,
+                retry,
+            } => Arc::new(crate::failover::FailoverStore::new(
+                build_store(primary).await?,
+                build_store(secondary).await?,
+                retry.clone(),
+            )),
+            StoreConfig::Shared { id, label, store } => {
+                static STORES: Registry = Registry::const_new(None);
+                let (inner, lead) = STORES.get(id, || build_store(store)).await?;
+                Arc::new(crate::failover::SharedStore {
+                    inner,
+                    lead,
+                    label: label.clone(),
+                })
+            }
+            StoreConfig::BestEffort {
+                store,
+                retry_secs,
+                quiet,
+            } => Arc::new(crate::best_effort::BestEffort::new(
+                build_store(store).await?,
+                *retry_secs,
+                *quiet,
+            )),
             StoreConfig::LegacyBuffer { primary, options } => {
                 Arc::new(crate::legacy_buffer::LegacyBuffer::new(primary, options.clone()).await?)
             }
@@ -679,7 +992,22 @@ pub fn build_store(cfg: &StoreConfig) -> BuildFuture<'_> {
                 .await?,
             ),
             StoreConfig::LegacyFile { options } => {
-                Arc::new(crate::legacy_file::LegacyFileStore::new(options.clone()).await?)
+                // The original lets several stores append to one file; share its writer.
+                static FILES: Registry = Registry::const_new(None);
+                let id = format!(
+                    "{:?}",
+                    crate::legacy_file::LegacyFileConfig {
+                        max_write_size: 0,
+                        ..options.clone()
+                    }
+                );
+                FILES
+                    .get(&id, || async {
+                        let store = crate::legacy_file::LegacyFileStore::new(options.clone());
+                        Ok(Arc::new(store.await?) as Arc<dyn Store>)
+                    })
+                    .await?
+                    .0
             }
             StoreConfig::Category {
                 model,
@@ -754,6 +1082,13 @@ pub fn build_store(cfg: &StoreConfig) -> BuildFuture<'_> {
                 write_category,
                 legacy,
             } => {
+                // Known only now: category copies insert their directory above it.
+                let sub = legacy.as_ref().map_or("", |l| l.sub_directory.as_str());
+                let path = &if sub.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{}/{sub}", path.trim_end_matches('/'))
+                };
                 #[cfg(feature = "native-hdfs")]
                 if url.starts_with("hdfs://") {
                     return Ok(Arc::new(crate::native_hdfs::NativeHdfsStore::new(
@@ -909,6 +1244,50 @@ mod tests {
         assert_eq!(recovered.buffered_count(), 2);
         Ok(())
     }
+    #[test]
+    fn payload_is_kept_once_and_unchanged() {
+        for bytes in [&b""[..], b"text", "ti\u{1ebf}ng".as_bytes(), b"\xff\0a"] {
+            let mut entry = entry("old");
+            entry.set_payload(bytes.to_vec());
+            assert_eq!(entry.payload(), bytes);
+            let binary = std::str::from_utf8(bytes).is_err();
+            assert_eq!(!entry.message_bytes.is_empty(), binary);
+        }
+    }
+    #[tokio::test]
+    async fn enqueue_waits_behind_a_journal_and_then_takes_records_directly() -> Result<()> {
+        let dir = tempdir()?;
+        let sink = primary(true, usize::MAX);
+        let failing = BufferStore::new(sink.clone(), 2, 10, dir.path().into()).await?;
+        failing.append(&[entry("1")]).await?;
+        drop(failing);
+        sink.down.store(false, Ordering::Relaxed);
+        let queue = Arc::new(crate::queue::QueuedStore::new(
+            sink.clone(),
+            crate::queue::Options {
+                target: 1,
+                interval: Duration::from_secs(600),
+                pause_replay_bytes: None,
+                must_succeed: true,
+                quiet: false,
+            },
+        ));
+        let buffer = BufferStore::new(queue, 2, 10, dir.path().into()).await?;
+        let refused = buffer.enqueue(vec![entry("2")]).unwrap_err();
+        assert_eq!(refused, [entry("2")]);
+        buffer.append(&refused).await?;
+        buffer.try_flush().await?;
+        assert!(buffer.enqueue(vec![entry("3"), entry("4")]).is_ok());
+        assert!(buffer.drain().await.is_empty());
+        let seen: Vec<_> = sink
+            .records
+            .lock()
+            .iter()
+            .map(|e| e.message.clone())
+            .collect();
+        assert_eq!(seen, ["1", "2", "3", "4"]);
+        Ok(())
+    }
     #[tokio::test]
     async fn corrupt_or_legacy_spools_fail_startup_without_deletion() -> Result<()> {
         let dir = tempdir()?;
@@ -959,6 +1338,23 @@ mod tests {
             assert!(text.contains("source"));
         }
         Ok(())
+    }
+    #[test]
+    fn tsv_keeps_utf8_payloads_readable_and_escapes_other_bytes() {
+        let line = |bytes: &[u8]| {
+            Entry {
+                category: "c".into(),
+                message: String::new(),
+                message_bytes: bytes.into(),
+                metadata: HashMap::new(),
+                timestamp_ms: 1,
+            }
+            .line()
+        };
+        assert_eq!(line(b"GET /api 200"), "1\tc\tGET /api 200\t{}\n");
+        assert_eq!(line("xin chào".as_bytes()), "1\tc\txin chào\t{}\n");
+        // A literal backslash sequence and an escaped raw byte stay distinguishable.
+        assert_eq!(line(b"\\xff\xff\t"), "1\tc\t\\\\xff\\xff\\t\t{}\n");
     }
     #[tokio::test]
     async fn concurrent_file_appends_do_not_interleave_records() -> Result<()> {

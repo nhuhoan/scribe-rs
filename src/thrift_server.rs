@@ -153,7 +153,10 @@ impl BinaryProtocol {
         if n < 0 || n as usize > buf.remaining() {
             bail!("invalid binary length");
         }
-        Ok(buf.split_to(n as usize).to_vec())
+        // A plain copy: splitting the shared frame costs more than these short strings.
+        let bytes = buf[..n as usize].to_vec();
+        buf.advance(n as usize);
+        Ok(bytes)
     }
     fn read_string(buf: &mut BytesMut) -> Result<String> {
         Ok(String::from_utf8(Self::read_binary(buf)?)?)
@@ -366,13 +369,45 @@ async fn read_frame(stream: &mut TcpStream, max_bytes: usize) -> Result<BytesMut
     Ok(body)
 }
 
-async fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
-    let len = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len).await.context("write frame length")?;
-    stream
-        .write_all(payload)
+/// Waits for a request up to the idle limit; once it starts, every read must make progress.
+async fn read_request(stream: &mut TcpStream, limits: &crate::config::Limits) -> Result<BytesMut> {
+    if limits.thrift_idle_timeout_secs == 0 {
+        stream.readable().await?;
+    } else {
+        let idle = Duration::from_secs(limits.thrift_idle_timeout_secs);
+        tokio::time::timeout(idle, stream.readable())
+            .await
+            .context("idle connection")??;
+    }
+    let stall = Duration::from_secs(limits.request_timeout_secs);
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(stall, stream.read_exact(&mut len_buf))
         .await
-        .context("write frame body")?;
+        .context("stalled frame length")??;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > limits.max_frame_bytes {
+        bail!("invalid frame length {len}");
+    }
+    let mut body = BytesMut::zeroed(len);
+    let mut read = 0;
+    while read < len {
+        let n = tokio::time::timeout(stall, stream.read(&mut body[read..]))
+            .await
+            .context("stalled frame")??;
+        if n == 0 {
+            bail!("connection closed inside a frame");
+        }
+        read += n;
+    }
+    Ok(body)
+}
+
+async fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+    // One write: a separate length segment stalls on Nagle plus the peer's delayed ACK.
+    let mut frame = BytesMut::with_capacity(payload.len() + 4);
+    frame.put_u32(u32::try_from(payload.len())?);
+    frame.put_slice(payload);
+    stream.write_all(&frame).await.context("write frame")?;
     stream.flush().await.context("flush frame")?;
     Ok(())
 }
@@ -381,26 +416,28 @@ async fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
 // Connection handler
 // ---------------------------------------------------------------------------
 
+/// Counters record every denial; under overload the log gets only a sample.
+fn warn_denied(error: &anyhow::Error) {
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let mut last = LAST.lock();
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        warn!(%error, "Thrift Log denied (reported at most every 5 s)");
+    }
+}
+
 async fn handle_connection(mut stream: TcpStream, router: Arc<Router>) -> Result<()> {
     let peer = stream.peer_addr().ok();
     debug!(?peer, "thrift client connected");
 
     loop {
-        let mut frame = match tokio::time::timeout(
-            Duration::from_secs(router.limits.request_timeout_secs),
-            read_frame(&mut stream, router.limits.max_frame_bytes),
-        )
-        .await
-        {
-            Err(_) => break,
-            Ok(result) => match result {
-                Ok(f) => f,
-                Err(e) => {
-                    // client disconnected or bad frame
-                    debug!(?peer, error = %e, "thrift connection closed");
-                    break;
-                }
-            },
+        let mut frame = match read_request(&mut stream, &router.limits).await {
+            Ok(f) => f,
+            Err(e) => {
+                // client disconnected, idle or stalled for too long, or bad frame
+                debug!(?peer, error = %e, "thrift connection closed");
+                break;
+            }
         };
 
         let (name, msg_type, seqid) = match BinaryProtocol::read_message_begin(&mut frame) {
@@ -431,16 +468,16 @@ async fn handle_connection(mut stream: TcpStream, router: Arc<Router>) -> Result
                                 true
                             }
                         }) // original Scribe skips blank categories.
-                        .map(|e| Entry {
-                            category: if e.category.is_empty() {
-                                "default".into()
-                            } else {
-                                e.category
-                            },
-                            message: String::from_utf8_lossy(&e.message).into_owned(),
-                            message_bytes: e.message,
-                            metadata: HashMap::new(),
-                            timestamp_ms: 0,
+                        .map(|e| {
+                            let mut entry = Entry {
+                                category: e.category,
+                                message: String::new(),
+                                message_bytes: Vec::new(),
+                                metadata: HashMap::new(),
+                                timestamp_ms: 0,
+                            };
+                            entry.set_payload(e.message);
+                            entry
                         })
                         .collect();
 
@@ -449,7 +486,7 @@ async fn handle_connection(mut stream: TcpStream, router: Arc<Router>) -> Result
                         Ok(n) if n == count => ResultCode::Ok,
                         Ok(_) => ResultCode::TryLater,
                         Err(e) => {
-                            warn!(error = %e, "thrift Log failed");
+                            warn_denied(&e);
                             ResultCode::TryLater
                         }
                     };
@@ -461,7 +498,8 @@ async fn handle_connection(mut stream: TcpStream, router: Arc<Router>) -> Result
                 }
             }
         } else {
-            match management(&router, &name, seqid, &mut frame).await {
+            let admin = router.thrift_admin().allows(peer.map(|p| p.ip()));
+            match management(&router, admin, &name, seqid, &mut frame).await {
                 Ok(reply) => out = reply,
                 Err(e) => {
                     tracing::warn!(method = %name,error = %e,"fb303 method failed");
@@ -506,7 +544,19 @@ pub async fn serve(
             _ = crate::stopped(&mut shutdown) => break,
             Some(result) = clients.join_next(), if !clients.is_empty() => { if let Err(e) = result { warn!(error = %e, "Thrift task failed"); } },
             connection = listener.accept() => {
-                let (socket, _) = connection?;
+                let (socket, _) = match connection {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        // EMFILE, ECONNABORTED, ... are transient; never stop the daemon.
+                        warn!(error = %e, "Thrift accept failed; retrying");
+                        tokio::time::sleep(crate::incoming::ACCEPT_RETRY).await;
+                        continue;
+                    }
+                };
+                let _ = socket.set_nodelay(true);
+                // Idle clients may stay connected; detect the ones that vanished.
+                #[cfg(unix)]
+                let _ = rustix::net::sockopt::set_socket_keepalive(&socket, true);
                 let Ok(permit) = permits.clone().try_acquire_owned() else { drop(socket); continue; };
                 let router = router.clone();
                 let mut stop = shutdown.clone();
@@ -545,8 +595,8 @@ pub async fn forward_stream(stream: &mut TcpStream, entries: &[Entry]) -> Result
         BinaryProtocol::write_struct_end(&mut payload);
     }
     BinaryProtocol::write_struct_end(&mut payload);
-    if payload.len() > 64 * 1024 * 1024 {
-        bail!("Thrift forward frame exceeds 64 MiB");
+    if payload.len() > 256 * 1024 * 1024 {
+        bail!("Thrift forward frame exceeds 256 MiB");
     }
     write_frame(stream, &payload).await?;
     let mut response = read_frame(stream, 1024 * 1024).await?;
@@ -578,10 +628,14 @@ pub async fn forward_stream(stream: &mut TcpStream, entries: &[Entry]) -> Result
 
 async fn management(
     router: &Arc<Router>,
+    admin: bool,
     name: &str,
     seq: i32,
     args: &mut BytesMut,
 ) -> Result<BytesMut> {
+    if !admin && matches!(name, "setOption" | "reinitialize" | "shutdown") {
+        bail!("{name} is not permitted from this address; see thrift_admin");
+    }
     let mut strings = HashMap::new();
     loop {
         let (kind, id) = BinaryProtocol::read_field_begin(args)?;
@@ -601,18 +655,19 @@ async fn management(
         BinaryProtocol::write_string(out, s);
     };
     match name {
-        "getName" => string_result(&mut out, "scribe"),
+        "getName" => string_result(&mut out, "Scribe"),
         "getVersion" => string_result(&mut out, env!("CARGO_PKG_VERSION")),
         "getStatus" => {
             BinaryProtocol::write_field_begin(&mut out, "success", ttype::I32, 0);
-            out.put_i32(if router.buffered() > 0 { 5 } else { 2 });
+            out.put_i32(if router.alert() { 5 } else { 2 });
         }
         "getStatusDetails" => string_result(
             &mut out,
-            if router.buffered() > 0 {
-                "pending retry journals"
+            // Empty when healthy, as in the original.
+            if router.alert() {
+                "undelivered records are waiting for retry"
             } else {
-                "ALIVE"
+                ""
             },
         ),
         "aliveSince" => {

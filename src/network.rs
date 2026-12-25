@@ -24,6 +24,10 @@ pub struct Options {
     pub pool: bool,
     pub pool_size: usize,
     pub idle_secs: u64,
+    /// Share connections with other stores that use the same upstream.
+    pub shared: bool,
+    /// Overrides timeout_secs when positive.
+    pub timeout_ms: u64,
     pub updater: Option<Updater>,
 }
 impl Default for Options {
@@ -32,6 +36,8 @@ impl Default for Options {
             pool: true,
             pool_size: 4,
             idle_secs: 60,
+            shared: true,
+            timeout_ms: 0,
             updater: None,
         }
     }
@@ -72,7 +78,10 @@ impl Pool {
         let stream = {
             let mut idle = self.idle.lock().await;
             idle.retain(|(t, _)| t.elapsed().as_secs() < self.idle_secs);
-            idle.pop().map(|(_, s)| s)
+            // An upstream may have closed it meanwhile; that must not count as a failure.
+            std::iter::from_fn(|| idle.pop())
+                .map(|(_, s)| s)
+                .find(|s| matches!(s.try_read(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock))
         };
         let mut stream = match stream {
             Some(s) => s,
@@ -85,18 +94,24 @@ impl Pool {
     }
 }
 static POOLS: OnceLock<parking_lot::Mutex<HashMap<String, Weak<Pool>>>> = OnceLock::new();
+fn new_pool(options: &Options) -> Arc<Pool> {
+    Arc::new(Pool {
+        slots: Arc::new(Semaphore::new(options.pool_size)),
+        idle: Mutex::new(Vec::new()),
+        idle_secs: options.idle_secs,
+    })
+}
 fn shared_pool(addr: &str, options: &Options) -> Arc<Pool> {
+    if !options.shared {
+        return new_pool(options);
+    }
     let key = format!("{addr}/{}/{}", options.pool_size, options.idle_secs);
     let mut pools = POOLS.get_or_init(Default::default).lock();
     pools.retain(|_, p| p.strong_count() > 0);
     if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
         return pool;
     }
-    let pool = Arc::new(Pool {
-        slots: Arc::new(Semaphore::new(options.pool_size)),
-        idle: Mutex::new(Vec::new()),
-        idle_secs: options.idle_secs,
-    });
+    let pool = new_pool(options);
     pools.insert(key, Arc::downgrade(&pool));
     pool
 }
@@ -105,6 +120,7 @@ pub struct ThriftNetworkStore {
     timeout: Duration,
     options: Options,
     next: AtomicUsize,
+    sent: std::sync::atomic::AtomicU64,
     pools: Mutex<HashMap<String, Arc<Pool>>>,
     mapping: Mutex<Option<(Instant, String)>>,
 }
@@ -112,7 +128,11 @@ impl ThriftNetworkStore {
     pub fn new(servers: Vec<String>, timeout: u64, options: Options) -> Self {
         Self {
             servers,
-            timeout: Duration::from_secs(timeout),
+            timeout: match options.timeout_ms {
+                0 => Duration::from_secs(timeout),
+                ms => Duration::from_millis(ms),
+            },
+            sent: Default::default(),
             options,
             next: AtomicUsize::new(0),
             pools: Mutex::new(HashMap::new()),
@@ -129,22 +149,38 @@ impl ThriftNetworkStore {
                 return Ok(vec![addr.clone()]);
             }
         }
-        let mappings = thrift_server::bucket_mapping(&updater.addr, &updater.category).await?;
-        let addr = mappings
-            .get(&updater.bucket_id)
-            .ok_or_else(|| anyhow::anyhow!("bucket updater missing bucket {}", updater.bucket_id))?
-            .clone();
+        let lookup = thrift_server::bucket_mapping(&updater.addr, &updater.category);
+        let found = match tokio::time::timeout(self.timeout, lookup).await {
+            Ok(Ok(mappings)) => mappings
+                .get(&updater.bucket_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing bucket {}", updater.bucket_id)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow::anyhow!("timeout")),
+        };
+        let addr = match (found, &*cached) {
+            (Ok(addr), _) => addr,
+            // Like the original, keep the last known destination.
+            (Err(e), Some((_, addr))) => {
+                tracing::warn!(error = %e, "bucket updater failed; keeping {addr}");
+                addr.clone()
+            }
+            (Err(e), None) => return Err(e.context("bucket updater failed")),
+        };
         *cached = Some((Instant::now(), addr.clone()));
         Ok(vec![addr])
     }
 }
 #[async_trait]
 impl Store for ThriftNetworkStore {
+    fn counters(&self) -> HashMap<String, u64> {
+        HashMap::from([("sent".into(), self.sent.load(Ordering::Relaxed))])
+    }
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
-        let targets = tokio::time::timeout(self.timeout, self.targets()).await??;
+        let targets = self.targets().await?;
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let mut last = None;
         for offset in 0..targets.len() {
@@ -166,7 +202,10 @@ impl Store for ThriftNetworkStore {
                 pool.send(addr, entries).await
             };
             match tokio::time::timeout(self.timeout, result).await {
-                Ok(Ok(n)) => return Ok(n),
+                Ok(Ok(n)) => {
+                    self.sent.fetch_add(n as u64, Ordering::Relaxed);
+                    return Ok(n);
+                }
                 Ok(Err(e)) => last = Some(e),
                 Err(_) => last = Some(anyhow::anyhow!("Thrift timeout")),
             }
@@ -226,6 +265,34 @@ mod tests {
         for store in [&first, &second, &first] {
             assert_eq!(store.append(&[entry()]).await?, 1);
         }
+        server.await??;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn connections_closed_while_idle_are_replaced_without_an_error() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await?;
+                frame(&mut stream).await?;
+                let mut response = message("Log");
+                response.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
+                stream.write_u32(response.len() as u32).await?;
+                stream.write_all(&response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let options = Options {
+            shared: false,
+            pool_size: 1,
+            ..Default::default()
+        };
+        let store = ThriftNetworkStore::new(vec![addr], 2, options);
+        assert_eq!(store.append(&[entry()]).await?, 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(store.append(&[entry()]).await?, 1);
+        assert_eq!(store.counters()["sent"], 2);
         server.await??;
         Ok(())
     }

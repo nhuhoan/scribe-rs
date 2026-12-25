@@ -132,7 +132,7 @@ async fn connect_tls(args: &Args) -> Result<ScribeClient<Channel>> {
     };
 
     // Let tonic derive the hostname, including bracketed IPv6, unless overridden.
-    let mut tls = ClientTlsConfig::new();
+    let mut tls = ClientTlsConfig::new().with_enabled_roots();
     if let Some(domain) = &args.domain {
         tls = tls.domain_name(domain);
     }

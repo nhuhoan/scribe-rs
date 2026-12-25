@@ -9,6 +9,9 @@ pub struct Config {
     pub listen_addr: String,
     #[serde(default)]
     pub thrift_listen_addr: Option<String>,
+    /// Who may call fb303 shutdown, reinitialize and setOption.
+    #[serde(default)]
+    pub thrift_admin: ThriftAdmin,
     #[serde(default = "default_metrics_addr")]
     pub metrics_addr: String,
     pub default_store: StoreConfig,
@@ -27,6 +30,40 @@ pub struct Config {
     pub max_msg_per_second: u64,
     #[serde(default)]
     pub max_queue_bytes: u64,
+    /// Deny requests while any in-memory `queue` store holds more than this; 0 is unlimited.
+    #[serde(default)]
+    pub max_memory_queue_bytes: u64,
+    /// Notes about accepted options without effect, logged once logging is available.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+    /// Loaded from an original configuration file: apply the original's routing and rate rules.
+    #[serde(skip)]
+    pub legacy: bool,
+    /// The configuration did not name a Thrift port.
+    #[serde(skip)]
+    pub default_port: bool,
+    /// Categories without a store are counted as "received bad" and discarded.
+    #[serde(skip)]
+    pub unmatched_bad: bool,
+}
+
+/// Thrift has no authentication, so state-changing calls are local-only by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThriftAdmin {
+    #[default]
+    Loopback,
+    Any,
+    None,
+}
+impl ThriftAdmin {
+    pub fn allows(self, peer: Option<std::net::IpAddr>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::None => false,
+            Self::Loopback => peer.is_some_and(|ip| ip.to_canonical().is_loopback()),
+        }
+    }
 }
 
 fn default_metrics_addr() -> String {
@@ -68,6 +105,15 @@ fn default_bucket_type() -> String {
 fn default_bucket_delimiter() -> String {
     ":".into()
 }
+fn default_target_write_size() -> u64 {
+    16384
+}
+fn default_max_write_interval() -> u64 {
+    1
+}
+fn default_best_effort_retry() -> u64 {
+    5
+}
 fn default_timeout() -> u64 {
     10
 }
@@ -82,6 +128,8 @@ pub struct Limits {
     pub max_connections: usize,
     pub request_timeout_secs: u64,
     pub max_frame_bytes: usize,
+    /// Close Thrift connections without requests for this long; 0 keeps them open.
+    pub thrift_idle_timeout_secs: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -93,6 +141,7 @@ impl Default for Limits {
             max_connections: 256,
             request_timeout_secs: 30,
             max_frame_bytes: 4 * 1024 * 1024,
+            thrift_idle_timeout_secs: 30,
         }
     }
 }
@@ -194,6 +243,45 @@ pub enum StoreConfig {
         bucket_range: u64,
     },
     Null,
+    /// Acknowledge from memory and write in batches (original StoreQueue behavior).
+    Queue {
+        store: Box<StoreConfig>,
+        #[serde(default = "default_target_write_size")]
+        target_write_size: u64,
+        #[serde(default = "default_max_write_interval")]
+        max_write_interval_secs: u64,
+        #[serde(default)]
+        pause_replay_bytes: Option<u64>,
+        /// When false, records of a failed write are counted as lost instead of retried.
+        #[serde(default = "default_true")]
+        must_succeed: bool,
+        /// Do not report WARNING while deliveries fail.
+        #[serde(default)]
+        quiet: bool,
+    },
+    /// Write to `secondary` while `primary` fails; nothing is replayed.
+    Failover {
+        primary: Box<StoreConfig>,
+        secondary: Box<StoreConfig>,
+        #[serde(default)]
+        retry: RetryConfig,
+    },
+    /// Every occurrence of one `id` is the same store instance.
+    #[serde(skip)]
+    Shared {
+        id: String,
+        /// Category under which its counters appear.
+        label: String,
+        store: Box<StoreConfig>,
+    },
+    /// Acknowledge and count records the wrapped store fails to accept.
+    BestEffort {
+        store: Box<StoreConfig>,
+        #[serde(default = "default_best_effort_retry")]
+        retry_secs: u64,
+        #[serde(default)]
+        quiet: bool,
+    },
     ThriftFile {
         path: PathBuf,
         #[serde(default = "default_max_file_size")]
@@ -258,6 +346,8 @@ pub struct RetryConfig {
     pub interval_secs: u64,
     pub jitter_secs: u64,
     pub adaptive: bool,
+    /// First adaptive interval; 0 means min_secs.
+    pub start_secs: u64,
     pub min_secs: u64,
     pub max_secs: u64,
     pub max_batches: usize,
@@ -268,6 +358,7 @@ impl Default for RetryConfig {
             interval_secs: 0,
             jitter_secs: 0,
             adaptive: false,
+            start_secs: 0,
             min_secs: 5,
             max_secs: 300,
             max_batches: 16,
@@ -275,6 +366,32 @@ impl Default for RetryConfig {
     }
 }
 impl RetryConfig {
+    /// Seconds to wait after a delivery; `current` carries the adaptive interval.
+    pub fn next_delay(&self, current: &mut u64, success: bool) -> u64 {
+        let jitter = if self.jitter_secs == 0 {
+            0
+        } else {
+            rand::random::<u64>() % (self.jitter_secs + 1)
+        };
+        if self.adaptive {
+            let old = match (*current, self.start_secs) {
+                (0, 0) => self.min_secs,
+                (0, start) => start,
+                (old, _) => old,
+            };
+            *current = if success {
+                old.saturating_sub(2).max(self.min_secs)
+            } else {
+                (old.saturating_mul(1414) / 1000 + jitter).min(self.max_secs)
+            };
+        }
+        // Only failures wait; after a success the next check continues.
+        match (success, self.adaptive) {
+            (true, _) => 0,
+            (false, true) => *current,
+            (false, false) => self.interval_secs + jitter,
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         if self.min_secs == 0
             || self.max_secs < self.min_secs
@@ -353,6 +470,34 @@ impl StoreConfig {
                 }
             }
             Self::Null => {}
+            Self::Queue {
+                store,
+                max_write_interval_secs,
+                ..
+            } => {
+                if *max_write_interval_secs == 0 || *max_write_interval_secs > 86400 {
+                    bail!("queue max_write_interval_secs must be between 1 and 86400");
+                }
+                store.validate()?;
+            }
+            Self::Failover {
+                primary,
+                secondary,
+                retry,
+            } => {
+                retry.validate()?;
+                primary.validate()?;
+                secondary.validate()?;
+            }
+            Self::Shared { store, .. } => store.validate()?,
+            Self::BestEffort {
+                store, retry_secs, ..
+            } => {
+                if *retry_secs == 0 || *retry_secs > 86400 {
+                    bail!("besteffort retry_secs must be between 1 and 86400");
+                }
+                store.validate()?;
+            }
             Self::LegacyFile { options } => options.validate()?,
             Self::Category {
                 model,
@@ -553,7 +698,10 @@ impl Config {
         };
         check_path(&self.default_store, &mut file_paths)?;
         for cat in &self.categories {
-            if cat.name.is_empty() || !routes.insert((&cat.name, cat.prefix)) {
+            // `*` alone is a valid prefix in original configurations.
+            if (cat.name.is_empty() && !(self.legacy && cat.prefix))
+                || !routes.insert((&cat.name, cat.prefix))
+            {
                 bail!("empty or duplicate category route: {}", cat.name);
             }
             cat.store.validate()?;
@@ -586,7 +734,7 @@ impl Config {
             || l.max_connections == 0
             || l.request_timeout_secs == 0
             || l.max_frame_bytes == 0
-            || l.max_frame_bytes > 64 * 1024 * 1024
+            || (l.max_frame_bytes > 64 * 1024 * 1024 && !self.legacy)
         {
             bail!("all limits must be positive; max_frame_bytes must not exceed 64 MiB");
         }

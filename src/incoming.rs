@@ -11,24 +11,37 @@ use tokio::time::{Instant, Sleep};
 use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 
+/// Delay after a failed accept, so EMFILE does not become a busy loop.
+pub const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 pub fn incoming(
     listener: TcpListener,
     max_connections: usize,
     idle: Duration,
 ) -> impl Stream<Item = io::Result<LimitedStream>> {
     let permits = Arc::new(Semaphore::new(max_connections));
-    TcpListenerStream::new(listener).filter_map(move |result| match result {
+    let accepted = TcpListenerStream::new(listener).then(|result| async move {
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "gRPC accept failed; retrying");
+            tokio::time::sleep(ACCEPT_RETRY).await;
+        }
+        result
+    });
+    Box::pin(accepted.filter_map(move |result| match result {
         Ok(stream) => match permits.clone().try_acquire_owned() {
-            Ok(permit) => Some(Ok(LimitedStream {
-                stream,
-                _permit: permit,
-                idle,
-                timer: Box::pin(tokio::time::sleep(idle)),
-            })),
+            Ok(permit) => {
+                let _ = stream.set_nodelay(true);
+                Some(Ok(LimitedStream {
+                    stream,
+                    _permit: permit,
+                    idle,
+                    timer: Box::pin(tokio::time::sleep(idle)),
+                }))
+            }
             Err(_) => None, // Drop over-limit sockets; do not queue unbounded connections.
         },
-        Err(e) => Some(Err(e)),
-    })
+        Err(_) => None, // Transient; an error item would terminate the server.
+    }))
 }
 pub struct LimitedStream {
     stream: TcpStream,

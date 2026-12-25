@@ -28,6 +28,7 @@ grpc_listen_addr=127.0.0.1:{grpc}
 metrics_addr=127.0.0.1:{metrics}
 buffer_dir={root}/journal
 check_interval=1
+ack_mode=durable
 new_thread_per_category=no
 <store>
 category=access

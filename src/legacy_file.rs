@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use chrono::{Datelike, Local, Timelike};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::{
     fs::{self, File, OpenOptions},
     io::AsyncWriteExt,
@@ -15,8 +16,13 @@ use tokio::{
 #[serde(default, deny_unknown_fields)]
 pub struct LegacyFileConfig {
     pub path: PathBuf,
+    /// Appended to `path`, below any category directory.
+    pub sub_directory: String,
     pub base_filename: String,
     pub max_size: u64,
+    /// A batch is split into writes of about this many bytes; files rotate between writes.
+    /// 0 treats every record as a write.
+    pub max_write_size: u64,
     pub max_files: usize,
     pub rotate_period: String,
     pub rotate_hour: u32,
@@ -37,8 +43,10 @@ impl Default for LegacyFileConfig {
     fn default() -> Self {
         Self {
             path: "/tmp".into(),
+            sub_directory: String::new(),
             base_filename: "scribe".into(),
             max_size: 1_000_000_000,
+            max_write_size: 1_000_000,
             max_files: 0,
             rotate_period: "never".into(),
             rotate_hour: 1,
@@ -58,6 +66,14 @@ impl Default for LegacyFileConfig {
     }
 }
 impl LegacyFileConfig {
+    /// Moves `sub_directory` into `path` once the category directory is known.
+    pub fn resolve(mut self) -> Self {
+        let sub = std::mem::take(&mut self.sub_directory);
+        if !sub.is_empty() {
+            self.path.push(sub);
+        }
+        self
+    }
     pub fn validate(&self) -> Result<()> {
         for name in [&self.base_filename, &self.base_symlink_name] {
             if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
@@ -97,20 +113,39 @@ pub fn period_seconds(period: &str) -> Result<Option<i64>> {
         .ok_or_else(|| anyhow::anyhow!("invalid rotate_period"))?;
     Ok(Some(seconds))
 }
+/// Most bytes held in memory for one write.
+const MAX_BUFFER: usize = 1024 * 1024;
 struct Current {
-    file: File,
+    file: Arc<std::fs::File>,
+    len: u64,
+    /// What max_size applies to: ThriftFile counts payloads only.
     size: u64,
     opened: chrono::DateTime<Local>,
     name: String,
     events: u64,
 }
+/// Writes in one blocking call, and returns the buffer for reuse. Tokio's own file type would
+/// copy the data once more and switch threads for every 2 MiB.
+async fn write(file: &Arc<std::fs::File>, bytes: Vec<u8>, sync: bool) -> Result<Vec<u8>> {
+    let file = file.clone();
+    tokio::task::spawn_blocking(move || {
+        std::io::Write::write_all(&mut &*file, &bytes)?;
+        if sync {
+            file.sync_data()?;
+        }
+        Ok(bytes)
+    })
+    .await?
+}
 pub struct LegacyFileStore {
     cfg: LegacyFileConfig,
     current: Mutex<Option<Current>>,
     _lock: std::fs::File,
+    lost: std::sync::atomic::AtomicU64,
 }
 impl LegacyFileStore {
     pub async fn new(cfg: LegacyFileConfig) -> Result<Self> {
+        let cfg = cfg.resolve();
         cfg.validate()?;
         fs::create_dir_all(&cfg.path).await?;
         let lock = std::fs::OpenOptions::new()
@@ -119,23 +154,32 @@ impl LegacyFileStore {
             .write(true)
             .open(cfg.path.join(format!(".{}.lock", cfg.base_filename)))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        Ok(Self {
+        let store = Self {
             cfg,
             current: Mutex::new(None),
             _lock: lock,
-        })
+            lost: Default::default(),
+        };
+        // The file and its symlink exist from the start, even before the first record.
+        let first = store.open(false).await?;
+        *store.current.lock().await = Some(first);
+        Ok(store)
+    }
+    fn full(&self, size: u64) -> bool {
+        self.cfg.max_size > 0 && size > self.cfg.max_size
     }
     fn timed_out(&self, cur: &Current, now: chrono::DateTime<Local>) -> bool {
         let cfg = &self.cfg;
         match cfg.rotate_period.as_str() {
             "never" => false,
             "hourly" => {
-                now.timestamp() / 3600 != cur.opened.timestamp() / 3600
+                (now.date_naive(), now.hour()) != (cur.opened.date_naive(), cur.opened.hour())
                     && now.minute() >= cfg.rotate_minute
             }
             "daily" => {
                 now.date_naive() != cur.opened.date_naive()
-                    && (now.hour(), now.minute()) >= (cfg.rotate_hour, cfg.rotate_minute)
+                    && now.hour() >= cfg.rotate_hour
+                    && now.minute() >= cfg.rotate_minute // Both separately, as in the original.
             }
             _ => {
                 now.timestamp() - cur.opened.timestamp()
@@ -172,16 +216,15 @@ impl LegacyFileStore {
                 suffix = Some(suffix.map_or(n, |old: u64| old.max(n)));
             }
         }
-        let mut n = suffix.unwrap_or_else(|| {
-            if self.cfg.rotate_period == "hourly" {
+        let n = if rotating || self.cfg.rotate_on_reopen || self.cfg.thrift {
+            suffix.map_or(0, |n| n + 1)
+        } else {
+            suffix.unwrap_or(if self.cfg.rotate_period == "hourly" {
                 now.hour() as u64
             } else {
                 0
-            }
-        });
-        if suffix.is_some() && (rotating || self.cfg.rotate_on_reopen || self.cfg.thrift) {
-            n += 1;
-        }
+            })
+        };
         let name = format!("{base}_{n:05}");
         let file = OpenOptions::new()
             .create(true)
@@ -222,9 +265,12 @@ impl LegacyFileStore {
                 fs::remove_file(file).await?;
             }
         }
-        File::open(&self.cfg.path).await?.sync_all().await?;
+        if self.cfg.sync {
+            File::open(&self.cfg.path).await?.sync_all().await?;
+        }
         Ok(Current {
-            file,
+            file: Arc::new(file.into_std().await),
+            len: size,
             size,
             opened: now,
             name,
@@ -254,7 +300,7 @@ impl LegacyFileStore {
             }
         }
         let next = self.open(current.is_some()).await?;
-        if self.cfg.write_meta {
+        if self.cfg.write_meta && !self.cfg.thrift {
             if let Some(previous) = current.as_mut() {
                 let mut meta = format!(
                     "scribe_meta<new_logfile>: {}",
@@ -263,66 +309,82 @@ impl LegacyFileStore {
                 if self.cfg.add_newlines {
                     meta.push('\n');
                 }
-                previous.file.write_all(meta.as_bytes()).await?;
-                previous.file.sync_data().await?;
+                write(&previous.file, meta.into_bytes(), true).await?;
             }
         }
         *current = Some(next);
         Ok(())
     }
-    fn encode(&self, entry: &Entry, offset: u64) -> Result<Vec<u8>> {
+    /// Appends the stored form of `entry` to `out`.
+    fn encode(&self, entry: &Entry, offset: u64, out: &mut Vec<u8>) -> Result<()> {
+        let payload = entry.payload();
         if self.cfg.thrift && !self.cfg.use_simple_file {
             let chunk = if self.cfg.chunk_size == 0 {
                 16 * 1024 * 1024
             } else {
                 self.cfg.chunk_size
             };
-            if entry.payload().is_empty() {
-                return Ok(Vec::new());
+            if payload.is_empty() {
+                return Ok(());
             }
-            if entry.payload().len() + 4 > chunk {
-                bail!("event exceeds TFileTransport chunk size");
+            if payload.len() + 4 > chunk {
+                // TFileTransport skips such events; failing would block the queue forever.
+                tracing::warn!(
+                    bytes = payload.len(),
+                    "event larger than the ThriftFile chunk skipped"
+                );
+                self.lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
             }
+            let length = u32::try_from(payload.len())?;
             let remain = chunk - offset as usize % chunk;
-            let mut bytes = if remain < entry.payload().len() + 4 {
-                vec![0; remain]
-            } else {
-                Vec::new()
-            };
-            bytes.extend_from_slice(&u32::try_from(entry.payload().len())?.to_ne_bytes());
-            bytes.extend_from_slice(entry.payload());
-            return Ok(bytes);
+            if remain < payload.len() + 4 {
+                out.resize(out.len() + remain, 0);
+            }
+            out.extend_from_slice(&length.to_ne_bytes());
+            out.extend_from_slice(payload);
+            return Ok(());
         }
-        let mut bytes = Vec::new();
-        if self.cfg.write_category {
-            bytes.extend_from_slice(entry.category.as_bytes());
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(entry.payload());
-        if self.cfg.add_newlines {
-            bytes.push(b'\n');
+        if self.cfg.thrift {
+            out.extend_from_slice(payload);
+            return Ok(());
         }
         if self.cfg.chunk_size > 0 {
-            if bytes.len() > self.cfg.chunk_size {
-                bail!("message exceeds chunk_size");
+            let mut length = payload.len() + usize::from(self.cfg.add_newlines);
+            if self.cfg.write_category {
+                length += entry.category.len() + 1;
             }
             let remaining = self.cfg.chunk_size - offset as usize % self.cfg.chunk_size;
-            if bytes.len() > remaining {
-                let mut padded = vec![0; remaining];
-                padded.extend(bytes);
-                bytes = padded;
+            // `offset` counts from the start of the write, not of the file, and a message larger
+            // than a chunk is preceded by a whole empty one: that is what the original writes.
+            if length > remaining {
+                out.resize(out.len() + remaining, 0);
             }
         }
-        Ok(bytes)
+        if self.cfg.write_category {
+            out.extend_from_slice(entry.category.as_bytes());
+            out.push(b'\n');
+        }
+        out.extend_from_slice(payload);
+        if self.cfg.add_newlines {
+            out.push(b'\n');
+        }
+        Ok(())
     }
 }
 #[async_trait]
 impl Store for LegacyFileStore {
+    fn counters(&self) -> std::collections::HashMap<String, u64> {
+        match self.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => Default::default(),
+            lost => [("lost".into(), lost)].into(),
+        }
+    }
     async fn maintenance(&self) -> Result<()> {
         let mut current = self.current.lock().await;
         if current
             .as_ref()
-            .is_some_and(|f| self.timed_out(f, Local::now()))
+            .is_some_and(|f| self.full(f.size) || self.timed_out(f, Local::now()))
         {
             self.rotate(&mut current).await?;
         }
@@ -331,43 +393,82 @@ impl Store for LegacyFileStore {
     async fn append(&self, entries: &[Entry]) -> Result<usize> {
         let mut current = self.current.lock().await;
         let mut accepted = 0;
-        for entry in entries {
+        let mut buffer = Vec::new();
+        let limit = match self.cfg.max_write_size {
+            0 => 0,
+            _ if self.cfg.thrift || self.cfg.max_size == 0 => u64::MAX,
+            n => n.min(self.cfg.max_size),
+        };
+        while accepted < entries.len() {
             let result = async {
-                if current.as_ref().is_none_or(|f| {
-                    (self.cfg.max_size > 0 && f.size > self.cfg.max_size)
-                        || self.timed_out(f, Local::now())
-                }) {
+                if current
+                    .as_ref()
+                    .is_none_or(|f| self.full(f.size) || self.timed_out(f, Local::now()))
+                {
                     self.rotate(&mut current).await?;
                 }
                 let cur = current.as_mut().unwrap();
-                let bytes = self.encode(entry, cur.size)?;
-                let old = cur.size;
-                if let Err(e) = async {
-                    cur.file.write_all(&bytes).await?;
-                    cur.file.flush().await?;
-                    if self.cfg.sync {
-                        cur.file.sync_data().await?;
+                let old = cur.len;
+                let mut size = cur.size;
+                let mut bytes = std::mem::take(&mut buffer);
+                bytes.clear();
+                let mut n = 0;
+                let mut part = 0; // Bytes since the original would have issued a write.
+                for entry in &entries[accepted..] {
+                    let offset = if self.cfg.thrift {
+                        old + bytes.len() as u64
+                    } else {
+                        part
+                    };
+                    let start = bytes.len();
+                    match self.encode(entry, offset, &mut bytes) {
+                        Ok(()) => {}
+                        Err(e) if n == 0 => return Err(e),
+                        Err(_) => break, // Commit earlier records first.
                     }
-                    Ok::<_, anyhow::Error>(())
+                    let record = (bytes.len() - start) as u64;
+                    part += record;
+                    size += if self.cfg.thrift {
+                        entry.payload().len() as u64
+                    } else {
+                        record
+                    };
+                    n += 1;
+                    // Only after one of its writes does the original look at max_size, and
+                    // start a new padding offset.
+                    if limit == 0 || part > limit {
+                        part = 0;
+                        if self.full(size) || bytes.len() > MAX_BUFFER {
+                            break;
+                        }
+                    }
                 }
-                .await
-                {
-                    let _ = cur.file.set_len(old).await;
-                    *current = None;
-                    return Err(e);
+                let written = bytes.len() as u64;
+                match write(&cur.file, bytes, self.cfg.sync).await {
+                    Ok(bytes) => buffer = bytes,
+                    Err(e) => {
+                        let _ = cur.file.set_len(old);
+                        *current = None;
+                        return Err(e);
+                    }
                 }
-                cur.size += bytes.len() as u64;
-                cur.events += 1;
-                Ok(())
+                cur.len += written;
+                cur.size = size;
+                cur.events += n as u64;
+                // The next file appears at once, not with the next record.
+                if self.full(size) {
+                    if let Err(e) = self.rotate(&mut current).await {
+                        tracing::warn!(error = %format!("{e:#}"), "rotation failed; will retry");
+                    }
+                }
+                Ok(n)
             }
             .await;
-            if let Err(e) = result {
-                if accepted == 0 {
-                    return Err(e);
-                }
-                break;
+            match result {
+                Ok(n) => accepted += n,
+                Err(e) if accepted == 0 => return Err(e),
+                Err(_) => break,
             }
-            accepted += 1;
         }
         Ok(accepted)
     }
@@ -384,6 +485,33 @@ mod tests {
             timestamp_ms: 0,
             message_bytes: Vec::new(),
         }
+    }
+    #[tokio::test]
+    async fn batch_append_rotates_at_the_same_record_as_single_appends() -> Result<()> {
+        let entries: Vec<_> = (0..7).map(|n| entry(&format!("m{n}"))).collect();
+        let mut results = Vec::new();
+        for batch in [1, entries.len()] {
+            let dir = tempfile::tempdir()?;
+            let store = LegacyFileStore::new(LegacyFileConfig {
+                path: dir.path().into(),
+                add_newlines: true,
+                create_symlink: false,
+                max_size: 5,
+                ..Default::default()
+            })
+            .await?;
+            for chunk in entries.chunks(batch) {
+                assert_eq!(store.append(chunk).await?, chunk.len());
+            }
+            let mut files = Vec::new();
+            for n in 0..4 {
+                files.push(std::fs::read_to_string(dir.path().join(format!("scribe_{n:05}"))).ok());
+            }
+            results.push(files);
+        }
+        assert_eq!(results[0][0].as_deref(), Some("m0\nm1\n"));
+        assert_eq!(results[0], results[1]);
+        Ok(())
     }
     #[tokio::test]
     async fn raw_file_names_symlink_and_restart_append_match_scribe() -> Result<()> {

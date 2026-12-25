@@ -15,12 +15,13 @@ pub fn due(file: &RemoteFile, cfg: &LegacyFileConfig) -> bool {
     match cfg.rotate_period.as_str() {
         "never" => false,
         "hourly" => {
-            now.timestamp() / 3600 != file.opened.timestamp() / 3600
+            (now.date_naive(), now.hour()) != (file.opened.date_naive(), file.opened.hour())
                 && now.minute() >= cfg.rotate_minute
         }
         "daily" => {
             now.date_naive() != file.opened.date_naive()
-                && (now.hour(), now.minute()) >= (cfg.rotate_hour, cfg.rotate_minute)
+                && now.hour() >= cfg.rotate_hour
+                && now.minute() >= cfg.rotate_minute // Both separately, as in the original.
         }
         _ => {
             now.timestamp() - file.opened.timestamp()

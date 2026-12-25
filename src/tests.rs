@@ -537,14 +537,14 @@ async fn hdfs_native_and_webhdfs_write_real_blocks_read_back_and_enforce_retenti
         let cfg = StoreConfig::Hdfs {
             url: url.into(),
             path: path.clone(),
-            max_file_size: 64,
+            max_file_size: 18, // Two nine-byte records per file.
             max_files: 2,
             add_newlines: true,
             write_category: false,
             legacy: None,
         };
         let store = crate::store::build_store(&cfg).await?;
-        for n in 0..3 {
+        for n in 0..5 {
             assert_eq!(
                 store
                     .append(&[entry("hdfs", &format!("record-{n}"))])
@@ -566,7 +566,7 @@ async fn hdfs_native_and_webhdfs_write_real_blocks_read_back_and_enforce_retenti
         }
         assert_eq!(
             String::from_utf8(data)?,
-            "record-1\nrecord-2\n",
+            "record-2\nrecord-3\nrecord-4\n",
             "{kind} payload"
         );
         client.delete(&path, true).await?;
@@ -741,5 +741,190 @@ async fn fb303_reports_original_overall_category_and_ignore_counters() -> Result
     assert_eq!(counters["access:received good"], 1);
     assert_eq!(counters["scribe_overall:ignored"], 1);
     assert_eq!(counters["scribe_overall:denied for rate"], 1);
+    Ok(())
+}
+
+/// Destination that hangs until released, then acknowledges and records everything.
+struct Gated {
+    calls: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    seen: parking_lot::Mutex<Vec<String>>,
+    fail_first: std::sync::atomic::AtomicBool,
+}
+impl Gated {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            seen: Default::default(),
+            fail_first: true.into(),
+        })
+    }
+}
+#[async_trait::async_trait]
+impl crate::store::Store for Gated {
+    async fn append(&self, entries: &[Entry]) -> Result<usize> {
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("down");
+        }
+        self.calls.add_permits(1);
+        self.release.acquire().await?.forget();
+        self.seen
+            .lock()
+            .extend(entries.iter().map(|e| e.message.clone()));
+        Ok(entries.len())
+    }
+}
+
+#[tokio::test]
+async fn hung_replay_does_not_block_appends_or_hide_pending_bytes() -> Result<()> {
+    use crate::store::{BufferStore, Store};
+    let dir = tempfile::tempdir()?;
+    let primary = Gated::new();
+    let store =
+        Arc::new(BufferStore::new(primary.clone(), 256, 100, dir.path().join("spool")).await?);
+    assert_eq!(store.append(&[entry("x", "one")]).await?, 1);
+    let replay = tokio::spawn({
+        let store = store.clone();
+        async move { store.try_flush().await }
+    });
+    primary.calls.acquire().await?.forget(); // Replay is now stuck in the destination.
+    let before = store.pending_bytes();
+    assert!(before > 0);
+    let second = [entry("x", "two")];
+    let append = store.append(&second);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), append).await??,
+        1
+    );
+    assert!(store.pending_bytes() > before);
+    primary.release.add_permits(10);
+    assert_eq!(replay.await??, 2);
+    assert_eq!(*primary.seen.lock(), ["one", "two"]);
+    assert_eq!((store.pending(), store.pending_bytes()), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fb303_state_changes_are_loopback_only_by_default() -> Result<()> {
+    use crate::config::ThriftAdmin;
+    let local = Some("127.0.0.1".parse()?);
+    let mapped = Some("::ffff:127.0.0.1".parse()?);
+    let remote = Some("10.0.0.1".parse()?);
+    let default = ThriftAdmin::default();
+    assert!(default.allows(local) && default.allows(mapped));
+    assert!(!default.allows(remote) && !default.allows(None));
+    assert!(ThriftAdmin::Any.allows(remote) && !ThriftAdmin::None.allows(local));
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_flush_drains_a_large_backlog_of_single_messages_in_order() -> Result<()> {
+    use crate::store::{BufferStore, Store};
+    /// Rejects while down; then accepts at most 100 records per call.
+    #[derive(Default)]
+    struct Flaky {
+        up: std::sync::atomic::AtomicBool,
+        seen: parking_lot::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl Store for Flaky {
+        async fn append(&self, entries: &[Entry]) -> Result<usize> {
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("down");
+            }
+            let n = entries.len().min(100);
+            self.seen
+                .lock()
+                .extend(entries[..n].iter().map(|e| e.message.clone()));
+            Ok(n)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let primary = Arc::new(Flaky::default());
+    let store = BufferStore::new(primary.clone(), 256, 1000, dir.path().join("spool")).await?;
+    let mut expected = Vec::new();
+    // Single records plus multi-record journals, so partial ACKs split a file.
+    for n in 0..60 {
+        let batch: Vec<_> = (0..n % 7 + 1)
+            .map(|k| entry("x", &format!("{n}-{k}")))
+            .collect();
+        expected.extend(batch.iter().map(|e| e.message.clone()));
+        assert_eq!(store.append(&batch).await?, batch.len());
+    }
+    assert!(store.try_flush().await.is_err());
+    primary.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(store.try_flush().await?, expected.len());
+    assert_eq!(*primary.seen.lock(), expected);
+    assert_eq!((store.pending(), store.pending_bytes()), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_appends_share_one_write_and_get_their_own_result() -> Result<()> {
+    use crate::store::{BufferStore, Store};
+    let dir = tempfile::tempdir()?;
+    let primary = Gated::new();
+    primary
+        .fail_first
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let store = Arc::new(BufferStore::new(primary.clone(), 256, 100, dir.path().into()).await?);
+    let spawn = |n: usize| {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let batch: Vec<_> = (0..n % 3 + 1)
+                .map(|k| entry("x", &format!("{n}-{k}")))
+                .collect();
+            (batch.len(), store.append(&batch).await)
+        })
+    };
+    let first = spawn(0);
+    primary.calls.acquire().await?.forget(); // The first write is in progress.
+    let rest: Vec<_> = (1..20).map(spawn).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    primary.release.add_permits(2); // Exactly two writes may complete.
+    let mut total = 0;
+    for task in std::iter::once(first).chain(rest) {
+        let (len, result) = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert_eq!(result?, len);
+        total += len;
+    }
+    let seen = primary.seen.lock();
+    assert_eq!(seen.len(), total);
+    for n in 0..20 {
+        // Each request stays contiguous and in order.
+        let at = seen.iter().position(|m| *m == format!("{n}-0")).unwrap();
+        for k in 0..n % 3 + 1 {
+            assert_eq!(seen[at + k], format!("{n}-{k}"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_commit_maps_a_full_journal_to_the_right_callers() -> Result<()> {
+    use crate::store::{BufferStore, Store};
+    let dir = tempfile::tempdir()?;
+    let primary = Gated::new();
+    let store = Arc::new(BufferStore::new(primary, 256, 10, dir.path().into()).await?);
+    let tasks: Vec<_> = (0..8)
+        .map(|n| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .append(&[entry("x", &format!("{n}a")), entry("x", &format!("{n}b"))])
+                    .await
+            })
+        })
+        .collect();
+    let mut accepted = 0;
+    for task in tasks {
+        accepted += task.await??;
+    }
+    assert_eq!(accepted, 10);
+    assert_eq!(store.pending(), 10);
     Ok(())
 }
